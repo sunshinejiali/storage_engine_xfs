@@ -1,18 +1,18 @@
-#include "kvstore/storage_engine.hpp"
+#include "kvstore/file_pool.hpp"
+#include "kvstore/interfaces.hpp"
 #include "kvstore/l2p.hpp"
 #include "kvstore/metadata_log.hpp"
-#include "kvstore/interfaces.hpp"
-#include "kvstore/file_pool.hpp"
+#include "kvstore/storage_engine.hpp"
 
 #include <cassert>
-#include <iostream>
-#include <memory>
-#include <vector>
 #include <fcntl.h>
-#include <unistd.h>
+#include <iostream>
+#include <linux/fsmap.h>
+#include <memory>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <linux/fsmap.h>
+#include <unistd.h>
+#include <vector>
 
 #ifndef FS_IOC_GETFSMAP
 #define FS_IOC_GETFSMAP _IOWR('X', 59, struct fsmap_head)
@@ -61,7 +61,8 @@ public:
                 close(fd);
                 return Status::IoError;
             }
-            if (fsmap_buf.h.fmh_entries == 0) break;
+            if (fsmap_buf.h.fmh_entries == 0)
+                break;
 
             for (uint32_t i = 0; i < fsmap_buf.h.fmh_entries; ++i) {
                 const struct fsmap &fe = fsmap_buf.e[i];
@@ -83,7 +84,8 @@ public:
                 out.push_back(e);
 
                 consumed = fe.fmr_offset + extent_len;
-                if (consumed >= expected_bytes) break;
+                if (consumed >= expected_bytes)
+                    break;
             }
         }
 
@@ -98,7 +100,6 @@ private:
 
 } // namespace kvse
 
-
 int main() {
     using namespace kvse;
     std::cout << "===== Start XFS+fsmap real allocate demo =====" << std::endl;
@@ -111,7 +112,7 @@ int main() {
     StorageEngine engine(l2p_mgr, meta_log);
 
     StorageEngine::DiskRuntime rt;
-    rt.config.key = {0,1,1};
+    rt.config.key = {0, 1, 1};
     rt.config.lba_size = 4096;
     rt.config.online = true;
     // 这里必须是 XFS 挂载点
@@ -129,7 +130,8 @@ int main() {
     // 示例：替换成你的 P6 分区起始 LBA
     uint64_t ns_start_lba = 0x0EE37900ULL;
     uint64_t lba_sz = 4096;
-    auto real_resolver = std::make_shared<XfsFsmapExtentResolver>(ns_start_lba, lba_sz);
+    auto real_resolver =
+        std::make_shared<XfsFsmapExtentResolver>(ns_start_lba, lba_sz);
 
     rt.dram_pool = file_pool;
     rt.dram_xal = real_resolver;
@@ -142,7 +144,7 @@ int main() {
 
     // 下面 begin_assembly / write_done / read_lookup 全部和你原来的代码保持不变
     ObjectId test_obj_id = 0x1001;
-    uint64_t obj_size = 8ULL * 1024 *1024;
+    uint64_t obj_size = 8ULL * 1024 * 1024;
     TargetMedia target_media = TargetMedia::DramData;
 
     BeginAssemblyReq begin_req{};
@@ -155,8 +157,9 @@ int main() {
     assert(begin_resp.status == Status::Ok);
     AssemblyId asm_id = begin_resp.assembly_id;
     std::cout << "[STEP2] begin_assembly ok, assembly_id:" << asm_id
-              << ", GPU extents count:" << begin_resp.extents.size() << std::endl;
-    for(const auto& e : begin_resp.extents) {
+              << ", GPU extents count:" << begin_resp.extents.size()
+              << std::endl;
+    for (const auto &e : begin_resp.extents) {
         std::cout << "  gpu-extent off:" << e.object_offset_bytes
                   << " lba_start:" << e.range.start
                   << " lba_cnt:" << e.range.count << std::endl;
@@ -170,7 +173,8 @@ int main() {
     assert(done_resp.status == Status::Ok);
     assert(done_resp.committed_epoch.has_value());
     MapEpoch commit_epoch = done_resp.committed_epoch.value();
-    std::cout << "[STEP3] object_write_done success, committed epoch:" << commit_epoch << std::endl;
+    std::cout << "[STEP3] object_write_done success, committed epoch:"
+              << commit_epoch << std::endl;
 
     L2PEntry entry_out{};
     auto lookup_st = engine.read_lookup(test_obj_id, 0, obj_size, entry_out);
@@ -181,7 +185,7 @@ int main() {
     assert(entry_out.dram.has_value());
     std::cout << "[STEP4] read_lookup verify ok, dram segments count:"
               << entry_out.dram->size() << std::endl;
-    for(const auto& seg : *entry_out.dram) {
+    for (const auto &seg : *entry_out.dram) {
         std::cout << "  seg obj_off:" << seg.object_offset
                   << " valid_bytes:" << seg.valid_bytes
                   << " dev lba:" << seg.extent.range.start
@@ -196,10 +200,11 @@ int main() {
     dup_req.request_id = 0xA001;
     auto dup_resp = engine.begin_assembly(dup_req);
     assert(dup_resp.status == Status::Ok);
-    std::cout << "[STEP5] deduplicated begin_assembly ok, assembly_id:" << dup_resp.assembly_id << std::endl;
+    std::cout << "[STEP5] deduplicated begin_assembly ok, assembly_id:"
+              << dup_resp.assembly_id << std::endl;
 
     ObjectId fail_obj = 0x2002;
-    uint64_t fail_size = 4ULL*1024*1024;
+    uint64_t fail_size = 4ULL * 1024 * 1024;
     BeginAssemblyReq fail_begin{};
     fail_begin.object_id = fail_obj;
     fail_begin.target_media = TargetMedia::DramData;
@@ -212,8 +217,10 @@ int main() {
     fail_done.failure_reason = WriteError::DeviceError;
     auto fail_resp = engine.object_write_done(fail_done);
     assert(fail_resp.status == Status::Ok);
-    std::cout << "[STEP6] simulate GPU write-failed ok, chunks released" << std::endl;
+    std::cout << "[STEP6] simulate GPU write-failed ok, chunks released"
+              << std::endl;
 
-    std::cout << "===== All XFS+fsmap real allocate demo passed =====" << std::endl;
+    std::cout << "===== All XFS+fsmap real allocate demo passed ====="
+              << std::endl;
     return 0;
 }

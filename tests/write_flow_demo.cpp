@@ -1,8 +1,8 @@
-#include "kvstore/storage_engine.hpp"
+#include "kvstore/file_pool.hpp"
+#include "kvstore/interfaces.hpp"
 #include "kvstore/l2p.hpp"
 #include "kvstore/metadata_log.hpp"
-#include "kvstore/interfaces.hpp"
-#include "kvstore/file_pool.hpp"
+#include "kvstore/storage_engine.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -15,11 +15,9 @@ namespace kvse {
  */
 class MockExtentResolver final : public IExtentResolver {
 public:
-    Status refresh_index() override {
-        return Status::Ok;
-    }
+    Status refresh_index() override { return Status::Ok; }
 
-    Status resolve_file(const std::string &/*absolute_path*/,
+    Status resolve_file(const std::string & /*absolute_path*/,
                         uint64_t expected_bytes,
                         std::vector<PhysicalExtent> &out) override {
         out.clear();
@@ -27,7 +25,7 @@ public:
         constexpr uint64_t chunk_size = 4ULL * 1024 * 1024;
         uint64_t offset = 0;
         const uint64_t lba_sz = 4096;
-        while(offset < expected_bytes) {
+        while (offset < expected_bytes) {
             uint64_t len = std::min(chunk_size, expected_bytes - offset);
             uint64_t lba_cnt = len / lba_sz;
             PhysicalExtent e{};
@@ -41,7 +39,7 @@ public:
         return Status::Ok;
     }
 };
-}//namespace kvse
+} // namespace kvse
 
 int main() {
     using namespace kvse;
@@ -58,9 +56,10 @@ int main() {
     // 3. StorageEngine实例
     StorageEngine engine(l2p_mgr, meta_log);
 
-    // 4. 构造DiskRuntime，DramMedia池（XfsFilePool真实本地文件；extent resolver使用mock）
+    // 4. 构造DiskRuntime，DramMedia池（XfsFilePool真实本地文件；extent
+    // resolver使用mock）
     StorageEngine::DiskRuntime rt;
-    rt.config.key = {0,1,1}; // NodeId=0 DevId=1 NsId=1
+    rt.config.key = {0, 1, 1}; // NodeId=0 DevId=1 NsId=1
     rt.config.lba_size = 4096;
     rt.config.online = true;
     rt.config.mountpoint = "/tmp";
@@ -88,7 +87,7 @@ int main() {
 
     // ========== 模拟写入对象流程 ==========
     ObjectId test_obj_id = 0x1001;
-    uint64_t obj_size = 8ULL * 1024 *1024; // 8MB对象，4K对齐
+    uint64_t obj_size = 8ULL * 1024 * 1024; // 8MB对象，4K对齐
     TargetMedia target_media = TargetMedia::DramData;
 
     // Step‑A：调用 begin_assembly，CPU预分配chunk，生成extent计划返回给GPU
@@ -102,8 +101,9 @@ int main() {
     assert(begin_resp.status == Status::Ok);
     AssemblyId asm_id = begin_resp.assembly_id;
     std::cout << "[STEP2] begin_assembly ok, assembly_id:" << asm_id
-              << ", GPU extents count:" << begin_resp.extents.size() << std::endl;
-    for(const auto& e : begin_resp.extents) {
+              << ", GPU extents count:" << begin_resp.extents.size()
+              << std::endl;
+    for (const auto &e : begin_resp.extents) {
         std::cout << "  gpu‑extent off:" << e.object_offset_bytes
                   << " lba_start:" << e.range.start
                   << " lba_cnt:" << e.range.count << std::endl;
@@ -119,7 +119,8 @@ int main() {
     assert(done_resp.status == Status::Ok);
     assert(done_resp.committed_epoch.has_value());
     MapEpoch commit_epoch = done_resp.committed_epoch.value();
-    std::cout << "[STEP3] object_write_done success, committed epoch:" << commit_epoch << std::endl;
+    std::cout << "[STEP3] object_write_done success, committed epoch:"
+              << commit_epoch << std::endl;
 
     // Step‑C：read_lookup，CPU查询L2P元数据校验写入结果
     L2PEntry entry_out{};
@@ -133,7 +134,7 @@ int main() {
               << entry_out.dram->size() << std::endl;
 
     // 打印segment信息
-    for(const auto& seg : *entry_out.dram) {
+    for (const auto &seg : *entry_out.dram) {
         std::cout << "  seg obj_off:" << seg.object_offset
                   << " valid_bytes:" << seg.valid_bytes
                   << " dev lba:" << seg.extent.range.start
@@ -149,11 +150,12 @@ int main() {
     dup_req.request_id = 0xA001;
     auto dup_resp = engine.begin_assembly(dup_req);
     assert(dup_resp.status == Status::Ok);
-    std::cout << "[STEP5] deduplicated begin_assembly ok, assembly_id:" << dup_resp.assembly_id << std::endl;
+    std::cout << "[STEP5] deduplicated begin_assembly ok, assembly_id:"
+              << dup_resp.assembly_id << std::endl;
 
     // Step‑E：模拟GPU写失败分支：新对象，回调返回Failed
     ObjectId fail_obj = 0x2002;
-    uint64_t fail_size = 4ULL*1024*1024;
+    uint64_t fail_size = 4ULL * 1024 * 1024;
     BeginAssemblyReq fail_begin{};
     fail_begin.object_id = fail_obj;
     fail_begin.object_size_bytes = fail_size;
@@ -167,7 +169,8 @@ int main() {
     fail_done.failure_reason = WriteError::DeviceError;
     auto fail_resp = engine.object_write_done(fail_done);
     assert(fail_resp.status == Status::Ok);
-    std::cout << "[STEP6] simulate GPU write‑failed ok, chunks released" << std::endl;
+    std::cout << "[STEP6] simulate GPU write‑failed ok, chunks released"
+              << std::endl;
 
     std::cout << "===== All write‑flow demo passed =====" << std::endl;
     return 0;
