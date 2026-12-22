@@ -5,153 +5,190 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace kvse {
-
 XfsFilePool::XfsFilePool(Config c) : cfg_(std::move(c)) {}
-
 Status XfsFilePool::initialize() {
+    if (cfg_.directory.empty() || !cfg_.chunk_bytes ||
+        !aligned(cfg_.chunk_bytes) || !cfg_.max_chunks)
+        return Status::InvalidArg;
+    std::lock_guard lk(mu_);
+    if (initialized_)
+        return Status::Busy;
     try {
         std::filesystem::create_directories(cfg_.directory);
+        chunks_.clear();
+        next_ = 1;
+        for (const auto &entry :
+             std::filesystem::directory_iterator(cfg_.directory)) {
+            if (!entry.is_regular_file())
+                continue;
+            const auto name = entry.path().filename().string();
+            constexpr const char *prefix = "chunk-";
+            constexpr const char *suffix = ".bin";
+            if (name.rfind(prefix, 0) != 0 ||
+                name.size() <= std::strlen(prefix) + std::strlen(suffix) ||
+                name.substr(name.size() - std::strlen(suffix)) != suffix)
+                continue;
+            const auto digits = name.substr(std::strlen(prefix),
+                                            name.size() - std::strlen(prefix) -
+                                                std::strlen(suffix));
+            ChunkId id{};
+            try {
+                size_t used{};
+                id = std::stoull(digits, &used);
+                if (used != digits.size() || id == 0)
+                    continue;
+            } catch (...) {
+                continue;
+            }
+            const uint64_t bytes = entry.file_size();
+            // Existing chunks are never assumed free: only durable log replay
+            // may promote a recognized committed chunk. All others remain
+            // quarantined.
+            chunks_.emplace(
+                id, Chunk{entry.path().string(), bytes, State::Quarantined});
+            if (id >= next_) {
+                if (id == std::numeric_limits<ChunkId>::max())
+                    return Status::OutOfSpace;
+                next_ = id + 1;
+            }
+        }
     } catch (...) {
         return Status::IoError;
     }
-    if (!cfg_.chunk_bytes || !aligned(cfg_.chunk_bytes)) {
-        return Status::InvalidArg;
-    }
+    initialized_ = true;
     return Status::Ok;
 }
-
-Status XfsFilePool::acquire(uint64_t min_bytes, ChunkId &id, std::string &path) {
+Status XfsFilePool::recover_committed(ChunkId id) {
     std::lock_guard lk(mu_);
-
-    if (!aligned(min_bytes) || min_bytes == 0) {
+    if (!initialized_)
         return Status::InvalidArg;
-    }
-
-    // 优先复用足够大的 FREE chunk
-    for (auto &[cid, c] : chunks_) {
+    auto it = chunks_.find(id);
+    if (it == chunks_.end())
+        return Status::NotFound;
+    if (it->second.state == State::Committed)
+        return Status::Ok;
+    if (it->second.state != State::Quarantined)
+        return Status::VersionMismatch;
+    if (!it->second.bytes || !aligned(it->second.bytes))
+        return Status::Corruption;
+    it->second.state = State::Committed;
+    return Status::Ok;
+}
+Status XfsFilePool::acquire(uint64_t min_bytes, ChunkId &id,
+                            std::string &path) {
+    std::lock_guard lk(mu_);
+    if (!initialized_ || !aligned(min_bytes) || min_bytes == 0)
+        return Status::InvalidArg;
+    for (auto &[cid, c] : chunks_)
         if (c.state == State::Free && c.bytes >= min_bytes) {
             c.state = State::Reserved;
             id = cid;
             path = c.path;
             return Status::Ok;
         }
-    }
-
-    // 统计 free 数量，同时全局总 chunk 上限保护
-    size_t free_count = 0;
-    for (const auto &entry : chunks_) {
-        if (entry.second.state == State::Free) {
-            ++free_count;
-        }
-    }
-    if (free_count == 0 && chunks_.size() >= cfg_.max_chunks) {
+    if (chunks_.size() >= cfg_.max_chunks || next_ == 0)
         return Status::OutOfSpace;
-    }
-
-    const uint64_t bytes =
-        ((min_bytes + cfg_.chunk_bytes - 1) / cfg_.chunk_bytes) * cfg_.chunk_bytes;
-
-    id = next_++;
-    path = cfg_.directory + "/chunk-" + std::to_string(id) + ".bin";
-
+    const uint64_t units =
+        min_bytes / cfg_.chunk_bytes + (min_bytes % cfg_.chunk_bytes != 0);
+    if (units > std::numeric_limits<uint64_t>::max() / cfg_.chunk_bytes)
+        return Status::OutOfSpace;
+    const uint64_t bytes = units * cfg_.chunk_bytes;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+        bytes > std::numeric_limits<size_t>::max())
+        return Status::OutOfSpace;
+    const ChunkId candidate = next_;
+    path = cfg_.directory + "/chunk-" + std::to_string(candidate) + ".bin";
     int fd = ::open(path.c_str(),
                     O_CREAT | O_EXCL | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return Status::IoError;
-    }
-
+    if (fd < 0)
+        return errno == EEXIST
+                   ? Status::Corruption
+                   : (errno == ENOSPC ? Status::OutOfSpace : Status::IoError);
     int rc = ::posix_fallocate(fd, 0, static_cast<off_t>(bytes));
     if (rc != 0) {
         ::close(fd);
         ::unlink(path.c_str());
         return rc == ENOSPC ? Status::OutOfSpace : Status::IoError;
     }
-
     void *zero = nullptr;
-    if (::posix_memalign(&zero, 4096,
-                          static_cast<size_t>(std::min<uint64_t>(bytes, 1024 * 1024)))) {
+    const size_t batch =
+        static_cast<size_t>(std::min<uint64_t>(bytes, 1024 * 1024));
+    if (::posix_memalign(&zero, 4096, batch) != 0) {
         ::close(fd);
         ::unlink(path.c_str());
         return Status::IoError;
     }
-
-    const size_t batch = static_cast<size_t>(std::min<uint64_t>(bytes, 1024 * 1024));
     std::memset(zero, 0, batch);
     uint64_t off = 0;
     bool ok = true;
-
     while (off < bytes) {
-        size_t n = static_cast<size_t>(std::min<uint64_t>(batch, bytes - off));
-        ssize_t wr = ::pwrite(fd, zero, n, static_cast<off_t>(off));
-        if (wr < 0 && errno == EINTR) {
-            continue;
-        }
+        const size_t n =
+            static_cast<size_t>(std::min<uint64_t>(batch, bytes - off));
+        ssize_t wr;
+        do {
+            wr = ::pwrite(fd, zero, n, static_cast<off_t>(off));
+        } while (wr < 0 && errno == EINTR);
         if (wr != static_cast<ssize_t>(n)) {
             ok = false;
             break;
         }
         off += n;
     }
-
     std::free(zero);
-
-    if (!ok || ::fdatasync(fd)) {
+    if (!ok || ::fdatasync(fd) != 0) {
         ::close(fd);
         ::unlink(path.c_str());
         return Status::IoError;
     }
-
-    ::close(fd);
-    chunks_.emplace(id, Chunk{path, bytes, State::Reserved});
+    if (::close(fd) != 0) {
+        ::unlink(path.c_str());
+        return Status::IoError;
+    }
+    chunks_.emplace(candidate, Chunk{path, bytes, State::Reserved});
+    if (candidate == std::numeric_limits<ChunkId>::max())
+        next_ = 0;
+    else
+        next_ = candidate + 1;
+    id = candidate;
     return Status::Ok;
 }
-
 Status XfsFilePool::release(ChunkId id) {
     std::lock_guard lk(mu_);
-
     auto it = chunks_.find(id);
-    if (it == chunks_.end()) {
+    if (it == chunks_.end())
         return Status::NotFound;
-    }
-
-    // release 只允许回滚还没提交的 Reserved；其他状态拒绝
-    if (it->second.state != State::Reserved) {
+    if (it->second.state == State::Free)
+        return Status::Ok;
+    if (it->second.state != State::Reserved)
         return Status::VersionMismatch;
-    }
-
     it->second.state = State::Free;
     return Status::Ok;
 }
-
 Status XfsFilePool::mark_committed(ChunkId id) {
     std::lock_guard lk(mu_);
-
     auto it = chunks_.find(id);
-    if (it == chunks_.end() || it->second.state != State::Reserved) {
+    if (it == chunks_.end())
+        return Status::NotFound;
+    if (it->second.state == State::Committed)
+        return Status::Ok;
+    if (it->second.state != State::Reserved)
         return Status::VersionMismatch;
-    }
-
     it->second.state = State::Committed;
     return Status::Ok;
 }
-
 Status XfsFilePool::mark_retired(ChunkId id) {
     std::lock_guard lk(mu_);
-
     auto it = chunks_.find(id);
-    if (it == chunks_.end()) {
+    if (it == chunks_.end())
         return Status::NotFound;
-    }
-    if (it->second.state != State::Committed) {
+    if (it->second.state != State::Committed)
         return Status::VersionMismatch;
-    }
-
     it->second.state = State::Retired;
     return Status::Ok;
 }
-
 } // namespace kvse

@@ -44,6 +44,10 @@ if(KVSE_BUILD_TESTS)
   add_test(NAME kvse_smoke COMMAND kvse_smoke)
   add_test(NAME kvse_write_demo COMMAND kvse_write_demo)
 
+  add_executable(kvse_cpu_core_tests tests/unit/test_cpu_core.cpp)
+  target_link_libraries(kvse_cpu_core_tests PRIVATE kv_storage_engine)
+  add_test(NAME kvse_cpu_core_tests COMMAND kvse_cpu_core_tests)
+
   #======== 新增 xal_chunk_demo：仅 KVSE_WITH_XAL=ON 才编译 ==========
   if(KVSE_WITH_XAL)
     add_executable(kvse_xal_chunk_demo tests/xal_chunk_demo.cpp)

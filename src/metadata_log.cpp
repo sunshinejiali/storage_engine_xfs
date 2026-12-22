@@ -1,20 +1,22 @@
 #include "kvstore/metadata_log.hpp"
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace kvse {
 namespace {
-
-// 全局日志文件头，放在文件最开始
+static_assert(std::endian::native == std::endian::little,
+              "Metadata Log v1 requires little-endian host encoding");
+#pragma pack(push, 1)
 struct LogFileHeader {
     uint32_t magic;
     uint16_t version;
-    uint16_t reserved;
+    uint16_t header_bytes;
 };
-
-// 单条记录头
 struct RecordHeader {
     uint32_t magic;
     uint16_t version;
@@ -22,165 +24,170 @@ struct RecordHeader {
     uint32_t payload_len;
     uint32_t payload_crc;
 };
-
-constexpr uint32_t kLogFileMagic  = 0x4b565345u;
-constexpr uint32_t kRecordMagic   = 0x4b565342u;
-constexpr uint16_t kLogVersion    = 1;
-
-uint32_t crc32(const uint8_t* p, size_t n) {
+#pragma pack(pop)
+constexpr uint32_t kLogFileMagic = 0x4b565345u;
+constexpr uint32_t kRecordMagic = 0x4b565342u;
+constexpr uint16_t kLogVersion = 1;
+constexpr uint32_t kMaxPayload = 16u * 1024u * 1024u;
+uint32_t crc32(const uint8_t *p, size_t n) {
     uint32_t c = ~0u;
     for (size_t i = 0; i < n; ++i) {
         c ^= p[i];
-        for (int b = 0; b < 8; ++b) {
-            c = (c >> 1) ^ (0xedb88320u & -(c & 1u));
-        }
+        for (int b = 0; b < 8; ++b)
+            c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
     }
     return ~c;
 }
-
-static bool read_all(int fd, void* buf, size_t len) {
-    auto* p = static_cast<uint8_t*>(buf);
-    size_t remain = len;
-    while (remain > 0) {
-        ssize_t r = ::read(fd, p, remain);
-        if (r < 0) {
+bool pread_all(int fd, void *buf, size_t len, off_t off, size_t &got) {
+    auto *p = static_cast<uint8_t *>(buf);
+    got = 0;
+    while (got < len) {
+        ssize_t n =
+            ::pread(fd, p + got, len - got, off + static_cast<off_t>(got));
+        if (n < 0) {
             if (errno == EINTR)
                 continue;
             return false;
         }
-        if (r == 0)
-            return false; // EOF / 不完整
-        p += static_cast<size_t>(r);
-        remain -= static_cast<size_t>(r);
+        if (n == 0)
+            return true;
+        got += static_cast<size_t>(n);
     }
     return true;
 }
-
-} // namespace
-
-FileMetadataLog::FileMetadataLog(std::string p) : path_(std::move(p)) {}
-
-FileMetadataLog::~FileMetadataLog() {
-    if (fd_ >= 0) {
-        ::close(fd_);
+bool write_all(int fd, const void *buf, size_t len) {
+    auto *p = static_cast<const uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = ::write(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        done += static_cast<size_t>(n);
     }
+    return true;
 }
-
+} // namespace
+FileMetadataLog::FileMetadataLog(std::string p) : path_(std::move(p)) {}
+FileMetadataLog::~FileMetadataLog() {
+    if (fd_ >= 0)
+        ::close(fd_);
+}
 Status FileMetadataLog::open() {
-    // 打开读写，方便 replay 读，append 追加
+    std::lock_guard lk(mu_);
+    if (fd_ >= 0)
+        return Status::Busy;
     fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC, 0600);
-    if (fd_ < 0) {
+    if (fd_ < 0)
         return Status::IoError;
-    }
-
-    // 检查文件是否为空：空则写入全局文件头
-    off_t sz = ::lseek(fd_, 0, SEEK_END);
-    if (sz < 0) {
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0) {
         ::close(fd_);
         fd_ = -1;
         return Status::IoError;
     }
-    if (sz == 0) {
-        LogFileHeader fh{kLogFileMagic, kLogVersion, 0};
-        if (!read_all(fd_, &fh, sizeof(fh))) {
-            return Status::IoError;
-        }
-        if (::pwrite(fd_, &fh, sizeof(fh), 0) != static_cast<ssize_t>(sizeof(fh))) {
+    if (st.st_size == 0) {
+        const LogFileHeader h{kLogFileMagic, kLogVersion,
+                              sizeof(LogFileHeader)};
+        if (!write_all(fd_, &h, sizeof(h)) || ::fdatasync(fd_) != 0) {
             ::close(fd_);
             fd_ = -1;
             return Status::IoError;
         }
-        if (::fdatasync(fd_) != 0) {
+    } else {
+        LogFileHeader h{};
+        size_t got{};
+        if (!pread_all(fd_, &h, sizeof(h), 0, got) || got != sizeof(h) ||
+            h.magic != kLogFileMagic || h.version != kLogVersion ||
+            h.header_bytes != sizeof(h)) {
             ::close(fd_);
             fd_ = -1;
-            return Status::IoError;
+            return Status::Corruption;
         }
     }
     return Status::Ok;
 }
-
-Status FileMetadataLog::append(uint16_t type, const void* data, uint32_t bytes, bool sync) {
-    if (fd_ < 0 || (!data && bytes != 0)) {
-        return Status::InvalidArg;
-    }
+Status FileMetadataLog::append(uint16_t type, const void *data, uint32_t bytes,
+                               bool sync) {
     std::lock_guard lk(mu_);
-
-    RecordHeader h{};
-    h.magic = kRecordMagic;
-    h.version = kLogVersion;
-    h.type = type;
-    h.payload_len = bytes;
-    h.payload_crc = crc32(static_cast<const uint8_t*>(data), bytes);
-
-    auto write_all = [&](const void* p, size_t n) {
-        auto* b = static_cast<const uint8_t*>(p);
-        while (n) {
-            ssize_t r = ::write(fd_, b, n);
-            if (r < 0) {
-                if (errno == EINTR)
-                    continue;
-                return false;
-            }
-            b += r;
-            n -= static_cast<size_t>(r);
-        }
-        return true;
-    };
-
-    if (!write_all(&h, sizeof(h)) || !write_all(data, bytes)) {
+    if (fd_ < 0 || (!data && bytes) || bytes > kMaxPayload)
+        return Status::InvalidArg;
+    if (poisoned_)
+        return Status::Busy;
+    const off_t start = ::lseek(fd_, 0, SEEK_END);
+    if (start < 0)
+        return Status::IoError;
+    RecordHeader h{kRecordMagic, kLogVersion, type, bytes,
+                   crc32(static_cast<const uint8_t *>(data), bytes)};
+    if (!write_all(fd_, &h, sizeof(h)) ||
+        (bytes && !write_all(fd_, data, bytes))) {
+        // A failed append must not leave a torn record in front of future
+        // appends.
+        if (::ftruncate(fd_, start) != 0 || ::fdatasync(fd_) != 0)
+            poisoned_ = true;
         return Status::IoError;
     }
     if (sync && ::fdatasync(fd_) != 0) {
+        poisoned_ = true;
         return Status::IoError;
     }
     return Status::Ok;
 }
-
-Status FileMetadataLog::replay(IMetadataLogVisitor& visitor) {
-    if (fd_ < 0) {
+Status FileMetadataLog::replay(IMetadataLogVisitor &visitor) {
+    std::lock_guard lk(mu_);
+    if (fd_ < 0)
         return Status::InvalidArg;
-    }
-    // 重放从文件起始位置开始
-    if (::lseek(fd_, 0, SEEK_SET) < 0) {
+    if (poisoned_)
+        return Status::Busy; // durability outcome is ambiguous; restart and
+                             // replay
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0)
         return Status::IoError;
-    }
-
+    const off_t file_size = st.st_size;
+    const off_t header_end = static_cast<off_t>(sizeof(LogFileHeader));
+    if (file_size < header_end)
+        return Status::Corruption;
+    off_t off = 0;
+    size_t got{};
     LogFileHeader fh{};
-    if (!read_all(fd_, &fh, sizeof(fh))) {
+    if (!pread_all(fd_, &fh, sizeof(fh), off, got) || got != sizeof(fh) ||
+        fh.magic != kLogFileMagic || fh.version != kLogVersion ||
+        fh.header_bytes != sizeof(fh))
         return Status::Corruption;
-    }
-    if (fh.magic != kLogFileMagic || fh.version != kLogVersion) {
-        return Status::Corruption;
-    }
-
-    // 逐条扫描记录
-    while (true) {
+    off = header_end;
+    while (off < file_size) {
         RecordHeader rh{};
-        if (!read_all(fd_, &rh, sizeof(rh))) {
-            // 读到不完整 header：尾部半写，停止重放，属于正常边界
-            break;
-        }
-        if (rh.magic != kRecordMagic || rh.version != kLogVersion) {
+        if (!pread_all(fd_, &rh, sizeof(rh), off, got))
+            return Status::IoError;
+        if (got < sizeof(rh))
+            break; // incomplete tail header
+        if (rh.magic != kRecordMagic || rh.version != kLogVersion ||
+            rh.payload_len > kMaxPayload)
             return Status::Corruption;
-        }
-
+        const off_t payload_off = off + static_cast<off_t>(sizeof(rh));
+        if (static_cast<uint64_t>(file_size - payload_off) < rh.payload_len)
+            break;
         std::vector<uint8_t> payload(rh.payload_len);
-        if (rh.payload_len > 0 && !read_all(fd_, payload.data(), payload.size())) {
-            // 头合法、payload 读不全：尾部半写，停止
-            break;
-        }
-
-        uint32_t computed_crc = crc32(payload.data(), payload.size());
-        if (computed_crc != rh.payload_crc) {
+        if (rh.payload_len && (!pread_all(fd_, payload.data(), payload.size(),
+                                          payload_off, got) ||
+                               got != payload.size()))
+            return Status::IoError;
+        if (crc32(payload.data(), payload.size()) != rh.payload_crc)
             return Status::Corruption;
-        }
-
-        Status st = visitor.visit(rh.type, payload.data(), payload.size());
-        if (st != Status::Ok) {
-            return st;
-        }
+        Status s = visitor.visit(rh.type, payload.data(), rh.payload_len);
+        if (s != Status::Ok)
+            return s;
+        off = payload_off + static_cast<off_t>(rh.payload_len);
+    }
+    // Remove a torn tail before any subsequent O_APPEND write can follow it.
+    if (off != file_size) {
+        if (::ftruncate(fd_, off) != 0 || ::fdatasync(fd_) != 0)
+            return Status::IoError;
     }
     return Status::Ok;
 }
-
 } // namespace kvse

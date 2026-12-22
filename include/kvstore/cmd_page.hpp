@@ -45,6 +45,7 @@ enum dram_rsp_stu : uint8_t {
 };
 #pragma pack(pop)
 static_assert(sizeof(DramPacket) == 32);
+static_assert(sizeof(DramPage) == 4096);
 
 static_assert(offsetof(DramPacket, pkt_type) == 0);
 static_assert(offsetof(DramPacket, rsp_stu) == 1);
@@ -59,7 +60,8 @@ struct CmdPageRef {
     uint64_t generation{};
 };
 uint32_t page_crc32(const DramPage &page);
-Status validate_packet(const DramPacket &, uint64_t dram_base,
-                       uint64_t dram_count, uint64_t nand_base,
-                       uint64_t nand_count);
+Status validate_packet(const DramPacket &, uint64_t dram_capacity_lbas,
+                       uint64_t nand_capacity_lbas);
+Status validate_page(const DramPage &, uint64_t dram_capacity_lbas,
+                     uint64_t nand_capacity_lbas);
 } // namespace kvse

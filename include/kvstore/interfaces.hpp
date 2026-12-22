@@ -24,6 +24,7 @@ public:
     virtual Status release(ChunkId id) = 0;
     virtual Status mark_committed(ChunkId id) = 0;
     virtual Status mark_retired(ChunkId id) = 0;
+    virtual Status recover_committed(ChunkId) { return Status::InvalidArg; }
 };
 class IDeviceIo {
 public:
@@ -42,6 +43,7 @@ public:
 class IMetadataLog {
 public:
     virtual ~IMetadataLog() = default;
+    virtual Status open() { return Status::Ok; }
     virtual Status append(uint16_t type, const void *data, uint32_t bytes,
                           bool sync) = 0;
 };

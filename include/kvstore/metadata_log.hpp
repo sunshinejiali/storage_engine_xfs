@@ -7,22 +7,25 @@ namespace kvse {
 class IMetadataLogVisitor {
 public:
     virtual ~IMetadataLogVisitor() = default;
-    virtual Status visit(uint16_t record_type, const void* payload, uint32_t len) = 0;
+    virtual Status visit(uint16_t record_type, const void *payload,
+                         uint32_t len) = 0;
 };
 
 class FileMetadataLog final : public IMetadataLog {
 public:
     explicit FileMetadataLog(std::string path);
-    ~FileMetadataLog();
+    ~FileMetadataLog() override;
+    FileMetadataLog(const FileMetadataLog &) = delete;
+    FileMetadataLog &operator=(const FileMetadataLog &) = delete;
 
     Status open() override;
-    Status append(uint16_t type, const void* data, uint32_t bytes, bool sync) override;
-
-    // 新增：扫描并重放全部合法记录
-    Status replay(IMetadataLogVisitor& visitor);
+    Status append(uint16_t type, const void *data, uint32_t bytes,
+                  bool sync) override;
+    Status replay(IMetadataLogVisitor &visitor);
 
 private:
     int fd_{-1};
+    bool poisoned_{};
     std::string path_;
     std::mutex mu_;
 };

@@ -23,6 +23,9 @@ public:
     Status select_offload_victims(const DiskKey &, uint64_t bytes,
                                   std::vector<ObjectId> &out) const;
     Status begin_offload(ObjectId id, MapEpoch expected);
+    // Replay durable COMMIT records after disks and their pools are registered.
+    Status recover();
+    Status retry_gpu_publish(ObjectId id);
 
 private:
     struct Reservation {
@@ -33,6 +36,9 @@ private:
         SegmentList segments;
         std::vector<ChunkId> chunks;
         bool completed{};
+        bool commit_durable{};
+        bool cpu_installed{};
+        MapEpoch committed_epoch{};
     };
     struct Retired {
         DiskKey disk;
@@ -50,6 +56,7 @@ private:
     std::unordered_map<AssemblyId, Reservation> reservations_;
     std::unordered_map<RequestId, AssemblyId> begin_dedup_;
     std::vector<Retired> retired_;
+    std::unordered_map<ObjectId, MapEpoch> pending_gpu_publish_;
     AssemblyId next_assembly_{1};
     AllocGen next_gen_{1};
 };

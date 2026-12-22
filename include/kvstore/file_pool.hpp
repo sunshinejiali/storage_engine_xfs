@@ -18,10 +18,12 @@ public:
     explicit XfsFilePool(Config cfg);
     // Creates the pool directory and validates pool configuration.
     Status initialize();
+    // Reconciles a chunk found on disk with a durable COMMIT record.
+    Status recover_committed(ChunkId id) override;
     // Reserves a free chunk or creates a new chunk of at least min_bytes.
     // On success, id identifies the chunk and path identifies its file.
     Status acquire(uint64_t min_bytes, ChunkId &id, std::string &path) override;
-    // Releases a reserved or retired chunk back to the Free state.
+    // Releases an uncommitted Reserved chunk after its I/O has drained.
     Status release(ChunkId id) override;
     // Marks a successfully reserved chunk as immutable and committed.
     Status mark_committed(ChunkId id) override;
@@ -29,9 +31,15 @@ public:
     Status mark_retired(ChunkId id) override;
 
 private:
-    // Free -> Reserved -> Committed -> Retired -> Free.
-    // Free and Retired chunks may be reused after an explicit release.
-    enum class State : uint8_t { Free, Reserved, Committed, Retired };
+    // Free -> Reserved -> Committed -> Retired. Retired is not reusable until
+    // GC.
+    enum class State : uint8_t {
+        Free,
+        Reserved,
+        Committed,
+        Retired,
+        Quarantined
+    };
     struct Chunk {
         // Absolute or configured-directory-relative path to the chunk file.
         std::string path;
@@ -43,5 +51,6 @@ private:
     std::mutex mu_;
     std::unordered_map<ChunkId, Chunk> chunks_;
     ChunkId next_{1};
+    bool initialized_{};
 };
 } // namespace kvse

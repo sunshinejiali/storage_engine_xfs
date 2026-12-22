@@ -5,6 +5,7 @@
 #include "kvstore/storage_engine.hpp"
 
 #include <cassert>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -30,7 +31,9 @@ public:
             uint64_t lba_cnt = len / lba_sz;
             PhysicalExtent e{};
             e.file_offset = offset;
-            e.device_lba = 0x10000 + offset / lba_sz; // mock设备LBA
+            e.device_lba =
+                next_lba_; // each mock chunk gets a distinct physical range
+            next_lba_ += lba_cnt;
             e.lba_count = lba_cnt;
             e.flags = 0;
             out.push_back(e);
@@ -38,6 +41,9 @@ public:
         }
         return Status::Ok;
     }
+
+private:
+    uint64_t next_lba_{0x10000};
 };
 } // namespace kvse
 
@@ -47,6 +53,8 @@ int main() {
 
     // 1. 准备元数据日志（临时文件）
     const std::string meta_log_path = "/tmp/kvse_demo_meta.log";
+    std::filesystem::remove(meta_log_path);
+    std::filesystem::remove_all("/tmp/kvse_demo_pool");
     FileMetadataLog meta_log(meta_log_path);
     assert(meta_log.open() == Status::Ok);
 
@@ -61,6 +69,7 @@ int main() {
     StorageEngine::DiskRuntime rt;
     rt.config.key = {0, 1, 1}; // NodeId=0 DevId=1 NsId=1
     rt.config.lba_size = 4096;
+    rt.config.namespace_lbas = 1ULL << 30;
     rt.config.online = true;
     rt.config.mountpoint = "/tmp";
     rt.config.pool_dir = "/tmp/kvse_demo_pool";

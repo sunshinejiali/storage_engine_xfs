@@ -1,10 +1,10 @@
 #include "kvstore/xal_extent_resolver.hpp"
 #ifdef KVSE_WITH_XAL
-#include <libxal.h>
-#include <xnvme.h>
 #include <cerrno>
 #include <cstdint>
+#include <libxal.h>
 #include <vector>
+#include <xnvme.h>
 
 namespace kvse {
 namespace {
@@ -145,20 +145,27 @@ Status XalExtentResolver::resolve_file(const std::string &path,
                 break;
             }
 
-            // LBA 对齐：起始 LBA、LBA 计数以设备 LBA 粒度为准
-            if ((c.start_block % lba_bytes) != 0 || (c.size % lba_bytes) != 0) {
+            // start_block/size 已经是 LBA 单位，不能再对 lba_bytes 取模。
+            if (c.start_block > UINT64_MAX - c.size) {
                 bad = true;
                 break;
             }
-
-            // 物理 LBA 落在 namespace 合法区间
-            uint64_t lba_last = c.start_block + c.size;
-            if (c.start_block >= ns_lba_end || lba_last > ns_lba_end) {
+            const uint64_t lba_last = c.start_block + c.size;
+            if (c.start_block >= ns_lba_end || lba_last > ns_lba_end ||
+                next_file_off > UINT64_MAX - extent_bytes) {
                 bad = true;
                 break;
             }
-
-            tmp.push_back({c.start_offset, c.start_block, c.size, e->flag});
+            for (const auto &prior : tmp) {
+                const uint64_t prior_end = prior.device_lba + prior.lba_count;
+                if (c.start_block < prior_end && prior.device_lba < lba_last) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad)
+                break;
+            tmp.push_back({e->file_offset, c.start_block, c.size, e->flag});
             next_file_off += extent_bytes;
         }
 
