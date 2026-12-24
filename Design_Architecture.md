@@ -3,6 +3,10 @@
 
 # 一、总体架构流程概述
 
+### 地址模型约定（实现中的统一规则）
+
+CPU L2P、GPU `StarExtentV2` 和 COMMIT 元数据只保存 Namespace 绝对地址 `namespace_lba + lba_count`。DRAM/NAND Region 的 `base_lba + capacity_4k` 只属于磁盘配置，不作为 L2P 的第二份地址。构造盘端 CMD 时，根据 `ExtentRef.media` 选择对应 Region，通过 `StorageEngine::derive_cmd_address()` 派生 Region-relative 4KiB block offset/count，并完成对齐、范围校验。绝对地址是唯一事实来源，CMD 相对地址是临时计算结果。
+
 ![架构](image-13.png)
 
 CPU 负责空间分配、对象提交、L2P 发布和旧位置回收。GPU 保存本会话已安装的 L2P 快照，命中后构造 NVMe 命令，通过uPCIe/xNVMe直接读写 SSD。CPU 选择后台搬运对象并写 CMD 页，盘上 APP 执行 dram_disk ↔ NAND 复制。初始版本只需要实现从DRAM -> NAND的写操作。

@@ -27,7 +27,6 @@ private:
     MapEpoch epoch_{0};
     IL2pPublisher *publisher_{};
 };
-Status validate_segments(const SegmentList &, uint64_t object_bytes,
-                         uint32_t lba_bytes);
-Status validate_l2p_entry(const L2PEntry &, uint32_t lba_bytes = 4096);
+Status validate_segments(const SegmentList &, uint64_t object_bytes);
+Status validate_l2p_entry(const L2PEntry &);
 } // namespace kvse

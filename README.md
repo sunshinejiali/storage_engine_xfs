@@ -10,7 +10,13 @@ This repository is a CPU-side implementation skeleton following `Storage_Engine_
 
 ## Important XAL model
 
-XAL maps extents; it does not allocate XFS blocks. `XfsFilePool` therefore creates and preallocates fixed-size chunk files (`posix_fallocate`) first. `XalExtentResolver` indexes the XFS/FIEMAP view and translates each file extent with `xal_extent_in_lba()`. Extents carrying `UNWRITTEN`, `NOADDR` or `SHARED` are rejected. The file must remain immutable while its physical extents are published. Do not reuse, truncate, unlink or rewrite a committed chunk until its L2P mapping has been retired and all GPU readers have passed the safe epoch.
+XAL maps extents; it does not allocate XFS blocks. `XfsFilePool` therefore creates and preallocates fixed-size chunk files (`posix_fallocate`) first. `XalExtentResolver` indexes the XFS/FIEMAP view and resolves each extent with `xal_extent_in_bytes()`. It converts the resulting physical byte offset and length to Namespace LBA only at the resolver boundary. Extents carrying `UNWRITTEN`, `NOADDR` or `SHARED` are rejected. The file must remain immutable while its physical extents are published. Do not reuse, truncate, unlink or rewrite a committed chunk until its L2P mapping has been retired and all GPU readers have passed the safe epoch.
+
+## Canonical address model
+
+CPU L2P, the metadata COMMIT record and GPU `StarExtentV2` store one canonical address: `namespace_lba + lba_count` in the absolute Namespace address space. They do not store a second Region-relative address. `DiskConfig` owns the DRAM/NAND Region base and 4KiB capacity. Immediately before building a firmware CMD packet, call `StorageEngine::derive_cmd_address()`; it derives the Region-relative 4KiB offset/count from the absolute LBA and the selected media Region, validating alignment and bounds. A single Object is allocated on one Namespace; placement may retry another disk only after the whole reservation on the previous disk has been released.
+
+The Namespace LBA size is explicit (`namespace_lba_bytes`). Region capacity and CMD offsets are always measured in 4KiB blocks; absolute LBA conversion accounts for devices whose Namespace LBA is smaller than 4KiB.
 
 ## Build
 
@@ -35,7 +41,7 @@ The `XalExtentResolver` expects a live `xnvme_dev` and `xal` opened against the 
 
 Implemented: file pool preallocation, XAL lookup/sequence-lock validation, extent-to-LBA conversion, all-or-nothing multi-extent reservation, begin/write-done object transaction, L2P epoch publication interface, append-only checksummed metadata records, CMD ABI layout and packet range checks.
 
-Integration work still required before production: recovery/replay of metadata log; persistent chunk inventory; real GPU mirror publisher; xNVMe device lifecycle/queue adapter; CMD slot allocator/transport and packet completion state machine; offload planner and GC gated by GPU safe_epoch; multi-disk placement policy; request deduplication persistence; rollback/recovery protocol if the L2P publisher succeeds but journal fsync fails. Do not enable data-path writes until these are completed.
+Integration work still required before production: persistent chunk inventory policy; production GPU mirror publisher; xNVMe device lifecycle/queue adapter; CMD slot allocator/transport and packet completion state machine; offload planner and GC gated by GPU safe_epoch; request deduplication persistence; and hardware validation of the XAL/firmware path. Do not enable data-path writes until these are completed.
 
 ## API use
 

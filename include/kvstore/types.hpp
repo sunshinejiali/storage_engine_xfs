@@ -67,23 +67,21 @@ struct LbaRange {
     uint64_t count{};
 };
 
-// CPU / CMD 使用的区域相对地址
-struct RegionRange {
-    uint64_t offset_4k{};
-    uint64_t count_4k{};
-};
-
-// GPU 使用的 Namespace 绝对地址
+// 唯一权威物理地址：CPU L2P、持久化元数据和 GPU 均使用 Namespace 绝对 LBA。
+// CMD 的 Region-relative 4KiB block 地址由 RegionConfig 按需派生，不写入 L2P。
 struct NamespaceRange {
     uint64_t start_lba{};
     uint64_t lba_count{};
 };
 
+struct CmdRegionRange {
+    uint64_t offset_4k{};
+    uint64_t count_4k{};
+};
+
 struct ExtentRef {
     DiskKey disk;
     TargetMedia media{TargetMedia::DramData};
-
-    RegionRange logical;
     NamespaceRange physical;
 
     AllocGen generation{};
@@ -144,10 +142,32 @@ struct DiskConfig {
     std::string pool_dir;
 
     uint64_t namespace_lbas; // 整个 Namespace 的 LBA 容量
+    uint32_t namespace_lba_bytes{4096}; // 设备 LBA 字节数；4KiB Region block 据此换算
     RegionConfig dram;
     RegionConfig nand;
 
     bool online{true};
 };
+inline bool derive_cmd_region_range(const NamespaceRange &absolute,
+                                    const RegionConfig &region,
+                                    uint32_t namespace_lba_bytes,
+                                    CmdRegionRange &out) {
+    if (!absolute.lba_count || !namespace_lba_bytes ||
+        kIoAlign % namespace_lba_bytes != 0 ||
+        absolute.start_lba < region.base_lba ||
+        absolute.start_lba > UINT64_MAX - absolute.lba_count)
+        return false;
+    const uint64_t lbas_per_4k = kIoAlign / namespace_lba_bytes;
+    const uint64_t delta_lba = absolute.start_lba - region.base_lba;
+    if (delta_lba % lbas_per_4k || absolute.lba_count % lbas_per_4k)
+        return false;
+    const uint64_t offset = delta_lba / lbas_per_4k;
+    const uint64_t count = absolute.lba_count / lbas_per_4k;
+    if (offset > region.capacity_4k || count > region.capacity_4k - offset ||
+        count > UINT64_MAX / kIoAlign)
+        return false;
+    out = {offset, count};
+    return true;
+}
 inline bool aligned(uint64_t x) { return x % kIoAlign == 0; }
 } // namespace kvse

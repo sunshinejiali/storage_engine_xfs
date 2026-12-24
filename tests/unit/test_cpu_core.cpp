@@ -58,7 +58,7 @@ int main() {
 
     kvse::ChunkId cid{};
     std::string path;
-    auto st_acq1 = pool.acquire(1024, cid, path);
+    auto st_acq1 = pool.acquire(4096, cid, path);
     if (st_acq1 != kvse::Status::Ok) {
         std::cerr << "acquire failed, status = " << static_cast<uint8_t>(st_acq1) << "\n";
         return 1;
@@ -72,7 +72,7 @@ int main() {
     }
     std::cout << "chunk committed\n";
 
-    auto st_acq2 = pool.acquire(1024, cid, path);
+    auto st_acq2 = pool.acquire(4096, cid, path);
     if (st_acq2 != kvse::Status::Ok) {
         std::cerr << "second acquire failed, status = " << static_cast<uint8_t>(st_acq2) << "\n";
         return 1;

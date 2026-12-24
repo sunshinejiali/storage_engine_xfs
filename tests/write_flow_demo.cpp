@@ -31,8 +31,6 @@ public:
             PhysicalExtent e{};
             e.file_offset = offset;
             e.length_bytes = len;
-            e.region_offset_4k = offset / lba_sz;
-            e.count_4k = lba_cnt;
             e.namespace_lba = next_lba_;
             e.namespace_lba_count = lba_cnt;
             e.flags = 0;
@@ -71,6 +69,9 @@ int main() {
     StorageEngine::DiskRuntime rt;
     rt.config.key = {0, 1, 1}; // NodeId=0 DevId=1 NsId=1
     rt.config.namespace_lbas = 1ULL << 30;
+    rt.config.namespace_lba_bytes = 4096;
+    rt.config.dram = {0x10000, 16384};
+    rt.config.nand = {0x20000, 16384};
     rt.config.online = true;
     rt.config.mountpoint = "/tmp";
     rt.config.pool_dir = "/tmp/kvse_demo_pool";

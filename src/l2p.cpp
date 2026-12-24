@@ -4,65 +4,48 @@
 #include <mutex>
 
 namespace kvse {
-namespace {
-bool mul_overflow(uint64_t a, uint64_t b, uint64_t &v) {
-    if (a && b > std::numeric_limits<uint64_t>::max() / a)
-        return true;
-    v = a * b;
-    return false;
-}
-} // namespace
-
-Status validate_segments(const SegmentList &segments, uint64_t bytes,
-                         uint32_t lba) {
-    if (segments.empty() || !lba || !bytes || bytes % lba)
+Status validate_segments(const SegmentList &segments, uint64_t bytes) {
+    if (segments.empty() || !bytes || !aligned(bytes))
         return Status::InvalidArg;
 
     uint64_t cursor = 0;
     for (const auto &s : segments) {
-        uint64_t start_bytes{}, capacity{};
-        if (!s.valid_bytes || s.object_offset != cursor ||
-            !s.extent.physical.lba_count || !s.extent.generation || !s.extent.chunk ||
-            s.extent.physical.start_lba > std::numeric_limits<uint64_t>::max() - s.extent.physical.lba_count ||
-            mul_overflow(s.extent.physical.start_lba, lba, start_bytes) ||
-            mul_overflow(s.extent.physical.lba_count, lba, capacity) ||
-            start_bytes % lba || capacity % lba || s.valid_bytes > capacity ||
+        const auto &p = s.extent.physical;
+        if (!s.valid_bytes || s.object_offset != cursor || !p.lba_count ||
+            !s.extent.generation || !s.extent.chunk ||
+            p.start_lba > std::numeric_limits<uint64_t>::max() - p.lba_count ||
             cursor > bytes || s.valid_bytes > bytes - cursor ||
-            s.valid_bytes % lba) {
+            !aligned(s.valid_bytes))
             return Status::Corruption;
-        }
         cursor += s.valid_bytes;
     }
     return cursor == bytes ? Status::Ok : Status::Corruption;
 }
 
-Status validate_l2p_entry(const L2PEntry &e, uint32_t lba) {
-    if (!e.object || !e.stored_bytes || !lba ||
+Status validate_l2p_entry(const L2PEntry &e) {
+    if (!e.object || !e.stored_bytes ||
         e.dram.has_value() == e.nand.has_value())
         return Status::InvalidArg;
 
     const auto &segments = e.dram ? *e.dram : *e.nand;
-    Status s = validate_segments(segments, e.stored_bytes, lba);
+    const TargetMedia expected = e.dram ? TargetMedia::DramData : TargetMedia::Nand;
+    Status s = validate_segments(segments, e.stored_bytes);
     if (s != Status::Ok)
         return s;
 
     const DiskKey owner = segments.front().extent.disk;
-    for (const auto &segment : segments)
-        if (segment.extent.disk != owner)
+    for (const auto &segment : segments) {
+        if (segment.extent.disk != owner || segment.extent.media != expected)
             return Status::Corruption;
+    }
 
     for (size_t i = 0; i < segments.size(); ++i) {
-        const auto &a = segments[i].extent;
+        const auto &a = segments[i].extent.physical;
+        const uint64_t ae = a.start_lba + a.lba_count;
         for (size_t j = i + 1; j < segments.size(); ++j) {
-            const auto &b = segments[j].extent;
-            if (a.disk != b.disk)
-                continue;
-
-            const uint64_t ae = a.physical.start_lba + a.physical.lba_count;
-            const uint64_t be = b.physical.start_lba + b.physical.lba_count;
-            if (ae < a.physical.start_lba || be < b.physical.start_lba)
-                return Status::Corruption;
-            if (a.physical.start_lba < be && b.physical.start_lba < ae)
+            const auto &b = segments[j].extent.physical;
+            const uint64_t be = b.start_lba + b.lba_count;
+            if (a.start_lba < be && b.start_lba < ae)
                 return Status::Corruption;
         }
     }
@@ -72,7 +55,7 @@ Status validate_l2p_entry(const L2PEntry &e, uint32_t lba) {
 Status L2PManager::install_cpu_at_epoch(const L2PEntry &n,
                                         std::optional<MapEpoch> expected,
                                         MapEpoch target_epoch) {
-    if (validate_l2p_entry(n, kIoAlign) != Status::Ok || !target_epoch)
+    if (validate_l2p_entry(n) != Status::Ok || !target_epoch)
         return Status::Corruption;
 
     std::unique_lock lk(mu_);

@@ -8,17 +8,6 @@
 
 namespace kvse {
 namespace {
-static bool mul_checked(uint64_t a, uint64_t b, uint64_t &out) {
-    if (a == 0 || b == 0) {
-        out = 0;
-        return true;
-    }
-    if (UINT64_MAX / a < b) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
 } // namespace
 
 XalContext::~XalContext() {
@@ -97,6 +86,8 @@ Status XalExtentResolver::resolve_file(const std::string &path,
         return Status::IoError;
     const uint64_t lba_bytes = geo->lba_nbytes;
     const uint64_t ns_lba_end = geo->nlb;
+    if (!lba_bytes)
+        return Status::IoError;
 
     for (int retry = 0; retry < 8; ++retry) {
         int seq = xal_get_seq_lock(xal_);
@@ -104,7 +95,8 @@ Status XalExtentResolver::resolve_file(const std::string &path,
             continue;
 
         struct xal_extents *spans = nullptr;
-        int rc = xal_get_extents(xal_, path.data(), &spans);
+        std::string mutable_path = path;
+        int rc = xal_get_extents(xal_, mutable_path.data(), &spans);
         if (rc)
             return rc == -ENOENT ? Status::NotFound : Status::IoError;
         if (!spans || spans->count == 0)
@@ -127,46 +119,40 @@ Status XalExtentResolver::resolve_file(const std::string &path,
             }
 
             xal_extent_converted c{};
-            rc = xal_extent_in_lba(xal_, e, &c);
-            if (rc || c.unit != XAL_EXTENT_UNIT_LBA || c.size == 0) {
+            rc = xal_extent_in_bytes(xal_, e, &c);
+            if (rc || c.unit != XAL_EXTENT_UNIT_BYTES || c.size == 0 ||
+                e->start_offset != next_file_off ||
+                c.start_offset != e->start_offset ||
+                c.start_block % lba_bytes || c.size % lba_bytes) {
                 bad = true;
                 break;
             }
 
-            uint64_t extent_bytes;
-            if (!mul_checked(c.size, lba_bytes, extent_bytes)) {
+            // XAL 的 start_block/size 是字节；仅在 Resolver 边界转换成设备 LBA。
+            const uint64_t namespace_lba = c.start_block / lba_bytes;
+            const uint64_t namespace_lba_count = c.size / lba_bytes;
+            if (!namespace_lba_count ||
+                namespace_lba > UINT64_MAX - namespace_lba_count ||
+                namespace_lba >= ns_lba_end ||
+                namespace_lba_count > ns_lba_end - namespace_lba ||
+                next_file_off > UINT64_MAX - c.size) {
                 bad = true;
                 break;
             }
-
-            // 校验 file offset 严格连续，禁止空洞
-            if (e->file_offset != next_file_off) {
-                bad = true;
-                break;
-            }
-
-            // start_block/size 已经是 LBA 单位，不能再对 lba_bytes 取模。
-            if (c.start_block > UINT64_MAX - c.size) {
-                bad = true;
-                break;
-            }
-            const uint64_t lba_last = c.start_block + c.size;
-            if (c.start_block >= ns_lba_end || lba_last > ns_lba_end ||
-                next_file_off > UINT64_MAX - extent_bytes) {
-                bad = true;
-                break;
-            }
+            const uint64_t lba_last = namespace_lba + namespace_lba_count;
             for (const auto &prior : tmp) {
-                const uint64_t prior_end = prior.device_lba + prior.lba_count;
-                if (c.start_block < prior_end && prior.device_lba < lba_last) {
+                const uint64_t prior_end =
+                    prior.namespace_lba + prior.namespace_lba_count;
+                if (namespace_lba < prior_end && prior.namespace_lba < lba_last) {
                     bad = true;
                     break;
                 }
             }
             if (bad)
                 break;
-            tmp.push_back({e->file_offset, c.start_block, c.size, e->flag});
-            next_file_off += extent_bytes;
+            tmp.push_back({c.start_offset, c.size, namespace_lba,
+                           namespace_lba_count, e->flag});
+            next_file_off += c.size;
         }
 
         int seq2 = xal_get_seq_lock(xal_);

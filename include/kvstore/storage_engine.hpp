@@ -24,6 +24,9 @@ public:
     ObjectWriteDoneResp object_write_done(const ObjectWriteDoneReq &req);
     Status read_lookup(ObjectId id, uint64_t offset, uint64_t bytes,
                        L2PEntry &entry) const;
+    // CMD 下发前按 ExtentRef.media 派生 Region-relative 4KiB 地址。
+    Status derive_cmd_address(const ExtentRef &extent,
+                              CmdRegionRange &out) const;
     Status select_offload_victims(const DiskKey &, uint64_t bytes,
                                   std::vector<ObjectId> &out) const;
     Status begin_offload(ObjectId id, MapEpoch expected);
