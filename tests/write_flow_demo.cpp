@@ -22,21 +22,22 @@ public:
                         uint64_t expected_bytes,
                         std::vector<PhysicalExtent> &out) override {
         out.clear();
-        // mock：每4MB一个physical extent，模拟底层磁盘LBA
         constexpr uint64_t chunk_size = 4ULL * 1024 * 1024;
-        uint64_t offset = 0;
         const uint64_t lba_sz = 4096;
+        uint64_t offset = 0;
         while (offset < expected_bytes) {
             uint64_t len = std::min(chunk_size, expected_bytes - offset);
             uint64_t lba_cnt = len / lba_sz;
             PhysicalExtent e{};
             e.file_offset = offset;
-            e.device_lba =
-                next_lba_; // each mock chunk gets a distinct physical range
-            next_lba_ += lba_cnt;
-            e.lba_count = lba_cnt;
+            e.length_bytes = len;
+            e.region_offset_4k = offset / lba_sz;
+            e.count_4k = lba_cnt;
+            e.namespace_lba = next_lba_;
+            e.namespace_lba_count = lba_cnt;
             e.flags = 0;
             out.push_back(e);
+            next_lba_ += lba_cnt;
             offset += len;
         }
         return Status::Ok;
@@ -45,6 +46,7 @@ public:
 private:
     uint64_t next_lba_{0x10000};
 };
+
 } // namespace kvse
 
 int main() {
@@ -68,13 +70,11 @@ int main() {
     // resolver使用mock）
     StorageEngine::DiskRuntime rt;
     rt.config.key = {0, 1, 1}; // NodeId=0 DevId=1 NsId=1
-    rt.config.lba_size = 4096;
     rt.config.namespace_lbas = 1ULL << 30;
     rt.config.online = true;
     rt.config.mountpoint = "/tmp";
     rt.config.pool_dir = "/tmp/kvse_demo_pool";
 
-    // 文件池配置：4MB chunk，最多16个chunk
     XfsFilePool::Config pool_cfg;
     pool_cfg.directory = rt.config.pool_dir;
     pool_cfg.chunk_bytes = 4ULL * 1024 * 1024;
@@ -82,12 +82,11 @@ int main() {
     auto file_pool = std::make_shared<XfsFilePool>(pool_cfg);
     assert(file_pool->initialize() == Status::Ok);
 
-    // 使用mock resolver，不需要XAL库
     auto mock_resolver = std::make_shared<MockExtentResolver>();
     rt.dram_pool = file_pool;
-    rt.dram_xal = mock_resolver;
+    rt.xal = mock_resolver; // 这里改成你 DiskRuntime 真实的 xal 成员名
     rt.nand_pool = nullptr;
-    rt.nand_xal = nullptr;
+
 
     // 注册磁盘到storage engine
     auto reg_st = engine.register_disk(rt);
@@ -113,9 +112,9 @@ int main() {
               << ", GPU extents count:" << begin_resp.extents.size()
               << std::endl;
     for (const auto &e : begin_resp.extents) {
-        std::cout << "  gpu‑extent off:" << e.object_offset_bytes
-                  << " lba_start:" << e.range.start
-                  << " lba_cnt:" << e.range.count << std::endl;
+        std::cout << "  gpu-extent off:" << e.object_offset_bytes
+                << " lba_start:" << e.namespace_lba
+                << " lba_cnt:" << e.lba_count << std::endl;
     }
 
     // Step‑B：【GPU侧】模拟完成写；CPU收到回调 object_write_done(Success)
@@ -145,10 +144,10 @@ int main() {
     // 打印segment信息
     for (const auto &seg : *entry_out.dram) {
         std::cout << "  seg obj_off:" << seg.object_offset
-                  << " valid_bytes:" << seg.valid_bytes
-                  << " dev lba:" << seg.extent.range.start
-                  << " lba_count:" << seg.extent.range.count
-                  << " chunk_id:" << seg.extent.chunk << std::endl;
+                << " valid_bytes:" << seg.valid_bytes
+                << " dev lba:" << seg.extent.physical.start_lba
+                << " lba_count:" << seg.extent.physical.lba_count
+                << " chunk_id:" << seg.extent.chunk << std::endl;
     }
 
     // Step‑D：测试重复begin_assembly去重（request_id非0）

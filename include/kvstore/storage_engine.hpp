@@ -10,8 +10,12 @@ class StorageEngine {
 public:
     struct DiskRuntime {
         DiskConfig config;
-        std::shared_ptr<IFilePool> dram_pool, nand_pool;
-        std::shared_ptr<IExtentResolver> dram_xal, nand_xal;
+
+        std::shared_ptr<IFilePool> dram_pool;
+        std::shared_ptr<IFilePool> nand_pool;
+
+        // 同一 Namespace 使用一个 XAL Resolver
+        std::shared_ptr<IExtentResolver> xal;
     };
     StorageEngine(L2PManager &l2p, IMetadataLog &log) : l2p_(l2p), log_(log) {}
     Status register_disk(DiskRuntime runtime);

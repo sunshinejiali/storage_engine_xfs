@@ -5,6 +5,12 @@
 #include <cstdint>
 namespace kvse {
 #pragma pack(push, 1)
+// CMD的地址规则
+/*
+cmd.dram_lba = dram_region_offset_4k;
+cmd.nand_lba = nand_region_offset_4k;
+cmd.lba_size = transfer_bytes / 4096;
+*/
 enum dram_cmd_type : uint8_t {
     dram_cmd_unuse = 0,
     dram_cmd_read = 1,
@@ -15,9 +21,9 @@ struct DramPacket {
     uint8_t pkt_type; // enum dram_cmd_type
     uint8_t rsp_stu;  // enum dram_rsp_stu
     uint8_t reserved[2];
-    uint32_t dram_lba; // 4KB aligned
-    uint32_t nand_lba;
-    uint32_t lba_size;
+    uint32_t dram_lba; // DRAM_DATA 区域内的相对 4KiB block offset
+    uint32_t nand_lba; // NAND 区域内的相对 4KiB block offset
+    uint32_t lba_size;  // 传输长度，单位 4KiB block
     uint8_t reserved2[16];
 };
 struct alignas(4096) DramPage {

@@ -66,9 +66,26 @@ struct LbaRange {
     uint64_t start{};
     uint64_t count{};
 };
+
+// CPU / CMD 使用的区域相对地址
+struct RegionRange {
+    uint64_t offset_4k{};
+    uint64_t count_4k{};
+};
+
+// GPU 使用的 Namespace 绝对地址
+struct NamespaceRange {
+    uint64_t start_lba{};
+    uint64_t lba_count{};
+};
+
 struct ExtentRef {
     DiskKey disk;
-    LbaRange range;
+    TargetMedia media{TargetMedia::DramData};
+
+    RegionRange logical;
+    NamespaceRange physical;
+
     AllocGen generation{};
     ChunkId chunk{};
 };
@@ -88,7 +105,11 @@ struct L2PEntry {
 struct StarExtentV2 {
     DiskKey disk;
     uint64_t object_offset_bytes{};
-    LbaRange range;
+
+    // GPU 使用 Namespace 绝对 LBA
+    uint64_t namespace_lba{};
+    uint64_t lba_count{};
+
     uint32_t access_token{};
 };
 struct BeginAssemblyReq {
@@ -112,13 +133,20 @@ struct ObjectWriteDoneResp {
     Status status{Status::InvalidArg};
     std::optional<MapEpoch> committed_epoch;
 };
+struct RegionConfig {
+    uint64_t base_lba;       // Namespace 绝对 LBA
+    uint64_t capacity_4k;    // 区域容量，单位 4KiB block
+};
 struct DiskConfig {
-    DiskKey key;
+    DiskKey key;             // node/dev/ns
     std::string device_uri;
     std::string mountpoint;
     std::string pool_dir;
-    uint32_t lba_size{4096};
-    uint64_t namespace_lbas{};
+
+    uint64_t namespace_lbas; // 整个 Namespace 的 LBA 容量
+    RegionConfig dram;
+    RegionConfig nand;
+
     bool online{true};
 };
 inline bool aligned(uint64_t x) { return x % kIoAlign == 0; }

@@ -4,8 +4,16 @@
 namespace kvse {
 struct PhysicalExtent {
     uint64_t file_offset{};
-    uint64_t device_lba{};
-    uint64_t lba_count{};
+    uint64_t length_bytes{};
+
+    // CMD 使用
+    uint64_t region_offset_4k{};
+    uint64_t count_4k{};
+
+    // GPU 使用
+    uint64_t namespace_lba{};
+    uint64_t namespace_lba_count{};
+
     uint8_t flags{};
 };
 class IExtentResolver {

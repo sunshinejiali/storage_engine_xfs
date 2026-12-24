@@ -40,9 +40,7 @@ constexpr uint16_t kCommitVersion = 1;
 } // namespace
 
 Status StorageEngine::register_disk(DiskRuntime r) {
-    if (!r.config.online || !r.config.namespace_lbas || !r.config.lba_size ||
-        r.config.lba_size != kIoAlign ||
-        ((!r.dram_pool || !r.dram_xal) && (!r.nand_pool || !r.nand_xal)))
+    if (!r.config.online || !r.config.namespace_lbas || !r.xal)
         return Status::InvalidArg;
     std::lock_guard lk(mu_);
     if (disks_.contains(r.config.key))
@@ -71,12 +69,13 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
                                      std::vector<ChunkId> &chunks,
                                      std::vector<StarExtentV2> &gpu) {
     auto pool = media == TargetMedia::DramData ? d.dram_pool : d.nand_pool;
-    auto xal = media == TargetMedia::DramData ? d.dram_xal : d.nand_xal;
-    if (!pool || !xal || !bytes || !aligned(bytes) ||
-        d.config.lba_size != kIoAlign)
+    auto xal = d.xal;
+    if (!pool || !xal || !bytes || !aligned(bytes)) {
         return Status::InvalidArg;
+    }
+
     uint64_t remain = bytes, object_off = 0;
-    while (remain) {
+    while (remain > 0) {
         const uint64_t request = std::min<uint64_t>(remain, 4ULL * 1024 * 1024);
         ChunkId cid{};
         std::string path;
@@ -86,6 +85,7 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
             chunks.clear();
             return st;
         }
+
         if (cid > std::numeric_limits<uint32_t>::max()) {
             (void)pool->release(cid);
             (void)release_chunks(d, media, chunks);
@@ -93,12 +93,7 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
             return Status::OutOfSpace;
         }
         chunks.push_back(cid);
-        st = xal->refresh_index();
-        if (st != Status::Ok) {
-            (void)release_chunks(d, media, chunks);
-            chunks.clear();
-            return st;
-        }
+
         std::vector<PhysicalExtent> phys;
         st = xal->resolve_file(path, request, phys);
         if (st != Status::Ok) {
@@ -106,50 +101,71 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
             chunks.clear();
             return st;
         }
+
         uint64_t file_cursor = 0;
         for (const auto &p : phys) {
-            uint64_t capacity{};
-            if (!p.lba_count ||
-                p.lba_count >
-                    std::numeric_limits<uint64_t>::max() / d.config.lba_size) {
+            // 校验：LBA 计数不能为 0、溢出
+            if (!p.namespace_lba_count ||
+                p.namespace_lba_count > std::numeric_limits<uint64_t>::max() / kIoAlign) {
                 (void)release_chunks(d, media, chunks);
                 chunks.clear();
                 return Status::Corruption;
             }
-            capacity = p.lba_count * d.config.lba_size;
+            uint64_t capacity = p.length_bytes;
+
             if (p.file_offset != file_cursor ||
                 capacity > request - file_cursor ||
-                p.device_lba >
-                    std::numeric_limits<uint64_t>::max() - p.lba_count ||
-                (d.config.namespace_lbas &&
-                 (p.device_lba >= d.config.namespace_lbas ||
-                  p.lba_count > d.config.namespace_lbas - p.device_lba))) {
+                (d.config.namespace_lbas != 0 &&
+                 (p.namespace_lba >= d.config.namespace_lbas ||
+                  p.namespace_lba_count > d.config.namespace_lbas - p.namespace_lba))) {
                 (void)release_chunks(d, media, chunks);
                 chunks.clear();
                 return Status::Corruption;
             }
+
             if (next_gen_ == 0 ||
                 next_gen_ == std::numeric_limits<AllocGen>::max()) {
                 (void)release_chunks(d, media, chunks);
                 chunks.clear();
                 return Status::OutOfSpace;
             }
+
+            // RegionRange / NamespaceRange 按你已有结构语义
+            RegionRange logical{p.region_offset_4k, p.count_4k};
+            NamespaceRange physical{p.namespace_lba, p.namespace_lba_count};
+
             ExtentRef e{
-                d.config.key, {p.device_lba, p.lba_count}, next_gen_++, cid};
+                d.config.key,
+                media,
+                logical,
+                physical,
+                next_gen_++,
+                cid
+            };
+
             segs.push_back({object_off + file_cursor, e, capacity});
-            gpu.push_back({d.config.key, object_off + file_cursor, e.range,
-                           static_cast<uint32_t>(cid & 0xffffffffu)});
+            gpu.push_back({
+                e.disk,
+                object_off + file_cursor,
+                e.physical.start_lba,
+                e.physical.lba_count,
+                static_cast<uint32_t>(cid & 0xffffffffu)
+            });
+
             file_cursor += capacity;
         }
+
         if (file_cursor != request) {
             (void)release_chunks(d, media, chunks);
             chunks.clear();
             return Status::Corruption;
         }
+
         object_off += request;
         remain -= request;
     }
-    Status validation = validate_segments(segs, bytes, d.config.lba_size);
+
+    Status validation = validate_segments(segs, bytes, kIoAlign);
     if (validation != Status::Ok) {
         (void)release_chunks(d, media, chunks);
         chunks.clear();
@@ -158,6 +174,7 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
     }
     return validation;
 }
+
 Status StorageEngine::release_chunks(DiskRuntime &d, TargetMedia m,
                                      const std::vector<ChunkId> &ids) {
     auto p = m == TargetMedia::DramData ? d.dram_pool : d.nand_pool;
@@ -203,9 +220,13 @@ BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
             resp.status = Status::Ok;
             resp.assembly_id = ri->second.id;
             for (const auto &s : ri->second.segments)
-                resp.extents.push_back(
-                    {s.extent.disk, s.object_offset, s.extent.range,
-                     static_cast<uint32_t>(s.extent.chunk & 0xffffffffu)});
+                resp.extents.push_back({
+                    s.extent.disk,
+                    s.object_offset,
+                    s.extent.physical.start_lba,
+                    s.extent.physical.lba_count,
+                    static_cast<uint32_t>(s.extent.chunk & 0xffffffffu)
+                });
             return resp;
         }
     }
@@ -222,9 +243,9 @@ BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
             continue;
         auto pool = req.target_media == TargetMedia::DramData ? d.dram_pool
                                                               : d.nand_pool;
-        auto resolver =
-            req.target_media == TargetMedia::DramData ? d.dram_xal : d.nand_xal;
-        if (!pool || !resolver)
+        // auto resolver =
+        //     req.target_media == TargetMedia::DramData ? d.dram_xal : d.nand_xal;
+        if (!pool)
             continue;
         if (next_assembly_ == 0 ||
             next_assembly_ == std::numeric_limits<AssemblyId>::max()) {
@@ -320,7 +341,7 @@ StorageEngine::object_write_done(const ObjectWriteDoneReq &req) {
         next.dram = r.segments;
     else
         next.nand = r.segments;
-    Status s = validate_l2p_entry(next, dit->second.config.lba_size);
+    Status s = validate_l2p_entry(next, kIoAlign);
     if (s != Status::Ok) {
         out.status = s;
         return out;
@@ -354,9 +375,16 @@ StorageEngine::object_write_done(const ObjectWriteDoneReq &req) {
     for (size_t i = 0; i < r.segments.size(); ++i) {
         const auto &x = r.segments[i];
         dst[i] = {
-            x.object_offset,     x.extent.disk.node,   x.extent.disk.dev,
-            x.extent.disk.ns,    x.extent.range.start, x.extent.range.count,
-            x.extent.generation, x.extent.chunk,       x.valid_bytes};
+            x.object_offset,
+            x.extent.disk.node,
+            x.extent.disk.dev,
+            x.extent.disk.ns,
+            x.extent.physical.start_lba,
+            x.extent.physical.lba_count,
+            x.extent.generation,
+            x.extent.chunk,
+            x.valid_bytes
+        };
     }
     s = log_.append(kLogCommit, payload.data(),
                     static_cast<uint32_t>(payload.size()), true);
@@ -470,12 +498,19 @@ Status StorageEngine::recover() {
                 static_cast<const uint8_t *>(data) + sizeof(h));
             for (uint32_t i = 0; i < h.segment_count; ++i) {
                 const auto &x = src[i];
-                segs.push_back({x.object_offset,
-                                {{x.node, x.dev, x.ns},
-                                 {x.lba_start, x.lba_count},
-                                 x.generation,
-                                 x.chunk},
-                                x.valid_bytes});
+                segs.push_back({
+                  x.object_offset,
+                  ExtentRef{
+                      {x.node, x.dev, x.ns},
+                      // media 要从 h.media 来，这里要往上拿
+                      static_cast<TargetMedia>(h.media),
+                      RegionRange{0, 0},
+                      NamespaceRange{x.lba_start, x.lba_count},
+                      x.generation,
+                      x.chunk
+                  },
+                  x.valid_bytes
+              });
             }
             if (h.media == static_cast<uint8_t>(TargetMedia::DramData))
                 e.dram = segs;
@@ -492,10 +527,10 @@ Status StorageEngine::recover() {
             if (!pool)
                 return Status::Offline;
             for (const auto &x : segs) {
-                if (x.extent.range.start >= di->second.config.namespace_lbas ||
-                    x.extent.range.count >
-                        di->second.config.namespace_lbas - x.extent.range.start)
+                if (x.extent.physical.start_lba >= di->second.config.namespace_lbas ||
+                    x.extent.physical.lba_count > di->second.config.namespace_lbas - x.extent.physical.start_lba) {
                     return Status::Corruption;
+                }
                 Status rs = pool->recover_committed(x.extent.chunk);
                 if (rs != Status::Ok)
                     return rs;

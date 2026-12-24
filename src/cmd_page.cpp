@@ -34,9 +34,10 @@ Status validate_packet(const DramPacket &p, uint64_t dram_cap,
         !all_zero(p.reserved, sizeof(p.reserved)) ||
         !all_zero(p.reserved2, sizeof(p.reserved2)) || p.lba_size == 0)
         return Status::InvalidArg;
-    const uint64_t d = p.dram_lba, n = p.nand_lba, count = p.lba_size;
-    if (d > dram_cap || count > dram_cap - d || n > nand_cap ||
-        count > nand_cap - n)
+    if (p.dram_lba > dram_cap ||
+        p.lba_size > dram_cap - p.dram_lba ||
+        p.nand_lba > nand_cap ||
+        p.lba_size > nand_cap - p.nand_lba)
         return Status::InvalidArg;
     return Status::Ok;
 }
