@@ -44,6 +44,11 @@ if(KVSE_BUILD_TESTS)
   add_test(NAME kvse_smoke COMMAND kvse_smoke)
   add_test(NAME kvse_write_demo COMMAND kvse_write_demo)
 
+  # Software-only DRAM<->NAND model for validating cw/cr packet semantics.
+  add_executable(kvse_mock_cw_cr_demo tests/mock_cw_cr_demo.cpp)
+  target_link_libraries(kvse_mock_cw_cr_demo PRIVATE kv_storage_engine)
+  add_test(NAME kvse_mock_cw_cr_demo COMMAND kvse_mock_cw_cr_demo)
+
   add_executable(kvse_cpu_core_tests tests/unit/test_cpu_core.cpp)
   target_link_libraries(kvse_cpu_core_tests PRIVATE kv_storage_engine)
   add_test(NAME kvse_cpu_core_tests COMMAND kvse_cpu_core_tests)
