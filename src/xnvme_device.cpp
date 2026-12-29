@@ -36,6 +36,10 @@ Status XnvmeDeviceIo::write(uint64_t l, uint32_t n, const void *p) {
 Status XnvmeDeviceIo::read(uint64_t l, uint32_t n, void *p) {
     return transfer(false, l, n, p);
 }
+uint32_t XnvmeDeviceIo::lba_bytes() const {
+    const auto* geo = xnvme_dev_get_geo(dev_);
+    return geo ? geo->lba_nbytes : 0;
+}
 Status XnvmeDeviceIo::flush() {
     if (!dev_)
         return Status::InvalidArg;

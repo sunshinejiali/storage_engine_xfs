@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(KVSE_WITH_XAL "Build XAL/XNVMe adapters" OFF)
 option(KVSE_BUILD_TESTS "Build unit tests" ON)
+set(KVSE_CMD_TRANSPORT_SOURCE "" CACHE FILEPATH "Platform source implementing the real ICmdTransport factory")
+set(KVSE_CMD_TRANSPORT_INCLUDE_DIRS "" CACHE STRING "Include directories for the platform CMD transport")
+set(KVSE_CMD_TRANSPORT_LIBRARIES "" CACHE STRING "Libraries required by the platform CMD transport")
 
 add_library(kv_storage_engine
   src/file_pool.cpp
@@ -14,6 +17,7 @@ add_library(kv_storage_engine
   src/l2p.cpp
   src/metadata_log.cpp
   src/cmd_page.cpp
+  src/data_movement.cpp
   src/storage_engine.cpp
 )
 
@@ -44,11 +48,6 @@ if(KVSE_BUILD_TESTS)
   add_test(NAME kvse_smoke COMMAND kvse_smoke)
   add_test(NAME kvse_write_demo COMMAND kvse_write_demo)
 
-  # Software-only DRAM<->NAND model for validating cw/cr packet semantics.
-  add_executable(kvse_mock_cw_cr_demo tests/mock_cw_cr_demo.cpp)
-  target_link_libraries(kvse_mock_cw_cr_demo PRIVATE kv_storage_engine)
-  add_test(NAME kvse_mock_cw_cr_demo COMMAND kvse_mock_cw_cr_demo)
-
   add_executable(kvse_cpu_core_tests tests/unit/test_cpu_core.cpp)
   target_link_libraries(kvse_cpu_core_tests PRIVATE kv_storage_engine)
   add_test(NAME kvse_cpu_core_tests COMMAND kvse_cpu_core_tests)
@@ -74,6 +73,25 @@ if(KVSE_BUILD_TESTS)
     set_tests_properties(kvse_xal_storage_engine_demo PROPERTIES
       DISABLED TRUE
       LABELS "requires_hardware;requires_nvme_xfs"
+    )
+
+    # Four-interface integration test. A concrete firmware ICmdTransport is
+    # supplied by the platform integration at link/runtime; absent backend => SKIP.
+    add_executable(kvse_cw_cr_integration tests/mock_cw_cr_demo.cpp)
+    target_link_libraries(kvse_cw_cr_integration PRIVATE kv_storage_engine)
+    if(KVSE_CMD_TRANSPORT_SOURCE)
+      target_sources(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_SOURCE})
+    endif()
+    if(KVSE_CMD_TRANSPORT_INCLUDE_DIRS)
+      target_include_directories(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_INCLUDE_DIRS})
+    endif()
+    if(KVSE_CMD_TRANSPORT_LIBRARIES)
+      target_link_libraries(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_LIBRARIES})
+    endif()
+    add_test(NAME kvse_cw_cr_integration COMMAND kvse_cw_cr_integration)
+    set_tests_properties(kvse_cw_cr_integration PROPERTIES
+      SKIP_RETURN_CODE 77
+      LABELS "requires_hardware;requires_nvme_xfs;requires_cmd_transport"
     )
   endif()
 

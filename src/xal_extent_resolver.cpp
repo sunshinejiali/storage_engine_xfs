@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <libxal.h>
 #include <vector>
-#include <xnvme.h>
+#include <libxnvme.h>
 
 namespace kvse {
 namespace {
@@ -85,7 +85,12 @@ Status XalExtentResolver::resolve_file(const std::string &path,
     if (!geo)
         return Status::IoError;
     const uint64_t lba_bytes = geo->lba_nbytes;
-    const uint64_t ns_lba_end = geo->nlb;
+    if (geo->lba_nbytes == 0 || geo->tbytes == 0) {
+        return Status::Error("invalid xNVMe namespace geometry");
+    }
+
+    const uint64_t ns_lba_end =
+        geo->tbytes / geo->lba_nbytes;
     if (!lba_bytes)
         return Status::IoError;
 

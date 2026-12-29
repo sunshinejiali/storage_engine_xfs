@@ -54,6 +54,10 @@ public:
 class ICmdTransport {
 public:
     virtual ~ICmdTransport() = default;
+    // submit() posts one 4KiB CMD page to the firmware queue. read_status()
+    // returns Busy until page_use == dram_page_cplt, then copies the completed
+    // page (including per-packet rsp_stu and updated page_crc). A slot must not
+    // be reused until completion is observed and release_slot() succeeds.
     virtual Status submit(const DiskKey &, uint16_t slot, const void *page,
                           size_t bytes) = 0;
     virtual Status read_status(const DiskKey &, uint16_t slot, void *page,
