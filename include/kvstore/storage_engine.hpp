@@ -14,11 +14,16 @@ public:
         std::shared_ptr<IFilePool> dram_pool;
         std::shared_ptr<IFilePool> nand_pool;
 
-        // 同一 Namespace 使用一个 XAL Resolver
+        // Only NAND files are resolved through XAL.
         std::shared_ptr<IExtentResolver> xal;
     };
     StorageEngine(L2PManager &l2p, IMetadataLog &log) : l2p_(l2p), log_(log) {}
     Status register_disk(DiskRuntime runtime);
+#ifdef KVSE_WITH_XAL
+    // The open context must outlive all engine operations on this disk.
+    Status register_namespace(const XalContext &, NodeId, DevId,
+                              const std::string &nand_pool_dir);
+#endif
     Status remove_disk(const DiskKey &disk);
     BeginAssemblyResp begin_assembly(const BeginAssemblyReq &req);
     ObjectWriteDoneResp object_write_done(const ObjectWriteDoneReq &req);

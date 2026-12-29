@@ -1,332 +1,334 @@
 #include "kvstore/xal_extent_resolver.hpp"
 #ifdef KVSE_WITH_XAL
+#include "kvstore/xnvme_device.hpp"
+#include "kvstore/dram_pool.hpp"
+#include <algorithm>
+#include <array>
 #include <cerrno>
-#include <cstdint>
-#include <libxal.h>
-#include <vector>
-#include <libxnvme.h>
-#include <filesystem>
-#include <fstream>
-#include <limits>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <memory>
+#include <regex>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#include <unistd.h>
 
 namespace kvse {
+namespace fs = std::filesystem;
 namespace {
-constexpr uint64_t kSysfsSectorBytes = 512;
-
-bool read_u64(const std::filesystem::path &path, uint64_t &value) {
-    std::ifstream in(path);
-    if (!(in >> value))
-        return false;
-    return true;
+Status xal_error(int rc) {
+    switch (rc) {
+    case 0: return Status::Ok;
+    case -ENOENT: return Status::NotFound;
+    case -ESTALE: return Status::VersionMismatch;
+    case -EBUSY: case -EAGAIN: return Status::Busy;
+    case -EXDEV: case -EINVAL: return Status::InvalidArg;
+    default: return Status::IoError;
+    }
 }
 
-Status discover_last_partition(const std::string &namespace_path,
-                               uint32_t lba_bytes,
-                               const std::string &mountpoint,
-                               PartitionInfo &out) {
-    if (!lba_bytes || mountpoint.empty())
-        return Status::InvalidArg;
-
-    const std::string ns_name =
-        std::filesystem::path(namespace_path).filename().string();
-
-    const std::filesystem::path sysfs =
-        std::filesystem::path("/sys/class/block") / ns_name;
-
-    if (!std::filesystem::exists(sysfs))
-        return Status::NotFound;
-
-    PartitionInfo selected{};
-    bool found = false;
-
-    for (const auto &entry :
-         std::filesystem::directory_iterator(sysfs)) {
-        const auto partition_file = entry.path() / "partition";
-
-        if (!std::filesystem::exists(partition_file))
-            continue;
-
-        uint64_t number = 0;
-        uint64_t start_512 = 0;
-        uint64_t size_512 = 0;
-
-        if (!read_u64(partition_file, number) ||
-            !read_u64(entry.path() / "start", start_512) ||
-            !read_u64(entry.path() / "size", size_512))
-            return Status::IoError;
-
-        if (!number || !size_512)
-            continue;
-
-        if (start_512 > UINT64_MAX / kSysfsSectorBytes ||
-            size_512 > UINT64_MAX / kSysfsSectorBytes)
-            return Status::Corruption;
-
-        const uint64_t start_bytes = start_512 * kSysfsSectorBytes;
-        const uint64_t size_bytes = size_512 * kSysfsSectorBytes;
-
-        if (start_bytes % lba_bytes || size_bytes % lba_bytes)
-            return Status::Corruption;
-
-        if (!found || number > selected.partition_number) {
-            selected.device_path =
-                "/dev/" + entry.path().filename().string();
-            selected.partition_number =
-                static_cast<uint32_t>(number);
-            selected.start_lba = start_bytes / lba_bytes;
-            selected.lba_count = size_bytes / lba_bytes;
-            selected.lba_bytes = lba_bytes;
-            found = true;
-        }
-    }
-
-    if (!found)
-        return Status::NotFound;
-
-    // Ensure the XFS mountpoint belongs to the selected partition.
-    struct stat mount_stat {};
-    struct stat partition_stat {};
-
-    if (::stat(mountpoint.c_str(), &mount_stat) != 0 ||
-        ::stat(selected.device_path.c_str(), &partition_stat) != 0)
-        return Status::IoError;
-
-    if (major(mount_stat.st_dev) != major(partition_stat.st_rdev) ||
-        minor(mount_stat.st_dev) != minor(partition_stat.st_rdev))
-        return Status::InvalidArg;
-
-    out = std::move(selected);
-
+// Compare the mounted filesystem UUID with the primary XFS superblock at
+// this BDF/NSID. A different qublk export can have identical geometry.
+Status verify_xfs(xnvme_dev *dev, const PartitionInfo &part, const xal_sb &sb) {
+    std::array<unsigned char, kIoAlign> header{};
+    XnvmeDeviceIo io(dev, part.start_lba, part.lba_count);
+    Status st = io.read(part.start_lba, kIoAlign / part.lba_bytes, header.data());
+    if (st != Status::Ok)
+        return st;
+    constexpr size_t uuid_offset = 32; // xfs_dsb.sb_uuid
+    if (std::memcmp(header.data(), "XFSB", 4) ||
+        std::all_of(std::begin(sb.uuid), std::end(sb.uuid), [](auto b) { return !b; }) ||
+        std::memcmp(header.data() + uuid_offset, sb.uuid, sizeof(sb.uuid)))
+        return Status::VersionMismatch;
     return Status::Ok;
 }
 } // namespace
 
 XalContext::~XalContext() {
+    if (lease_)
+        xal_close(lease_);
     if (xal_)
         xal_close(xal_);
     if (dev_)
         xnvme_dev_close(dev_);
+    if (dram_fd_ >= 0)
+        ::close(dram_fd_);
+}
+
+Status XalContext::open_homi(const HomiOptions &h, const std::string &mount) {
+    if (!h.nsid || !h.homi_id ||
+        !std::regex_match(h.bdf, std::regex("[[:xdigit:]]{4}:[[:xdigit:]]{2}:[01][[:xdigit:]][.][0-7]")))
+        return Status::InvalidArg;
+    xnvme_opts opts{};
+    xnvme_opts_set_defaults(&opts);
+    opts.be = "upcie";
+    opts.nsid = h.nsid;
+    opts.homi_id = h.homi_id;
+    return initialize(h.bdf, mount, XAL_BACKEND_FIEMAP, opts);
 }
 
 Status XalContext::open(const std::string &uri, const std::string &mount,
                         enum xal_backend backend, const char *xbe) {
-    // The target namespace is a fixed project convention.
-    if (uri != kDefaultNamespace || dev_ || xal_)
+    // A PCI URI must never reach xnvme_dev_open with homi_id == 0.
+    if (!std::regex_match(uri, std::regex("/dev/nvme[0-9]+n[0-9]+")) ||
+        (xbe && std::string_view(xbe).starts_with("upcie")))
         return Status::InvalidArg;
-
-    struct xnvme_opts xo {};
-    xnvme_opts_set_defaults(&xo);
+    xnvme_opts opts{};
+    xnvme_opts_set_defaults(&opts);
     if (xbe)
-        xo.be = xbe;
-
-    dev_ = xnvme_dev_open(uri.c_str(), &xo);
-    if (!dev_)
-        return Status::IoError;
-    const struct xnvme_geo *geo = xnvme_dev_get_geo(dev_);
-    if (!geo || !geo->lba_nbytes || !geo->tbytes) {
-        xnvme_dev_close(dev_);
-        dev_ = nullptr;
-        return Status::IoError;
-    }
-
-    Status ps = discover_last_partition(
-        uri, geo->lba_nbytes, mount, partition_);
-
-    if (ps != Status::Ok) {
-        xnvme_dev_close(dev_);
-        dev_ = nullptr;
-        partition_ = {};
-        return ps;
-    }
-
-    const uint64_t namespace_lbas =
-        geo->tbytes / geo->lba_nbytes;
-
-    if (partition_.start_lba >= namespace_lbas ||
-        partition_.lba_count >
-            namespace_lbas - partition_.start_lba) {
-        xnvme_dev_close(dev_);
-        dev_ = nullptr;
-        partition_ = {};
-        return Status::Corruption;
-    }
-
-    fprintf(stdout,
-        "[KVSE] Namespace=%s partition=%s number=%u "
-        "start_lba=%llu lba_count=%llu lba_bytes=%u\n",
-        uri.c_str(), partition_.device_path.c_str(),
-        partition_.partition_number,
-        static_cast<unsigned long long>(partition_.start_lba),
-        static_cast<unsigned long long>(partition_.lba_count),
-        partition_.lba_bytes);    
-
-    struct xal_opts opts {};
-    opts.be = backend;
-    opts.watch_mode = XAL_WATCHMODE_NONE;
-    if (backend == XAL_BACKEND_FIEMAP) {
-        if (mount.empty()) {
-            xnvme_dev_close(dev_);
-            dev_ = nullptr;
-            partition_ = {};
-            return Status::InvalidArg;
-        }
-        opts.mountpoint = mount.c_str();
-    }
-
-    int rc = xal_open(dev_, &xal_, &opts);
-    if (rc) {
-        xnvme_dev_close(dev_);
-        dev_ = nullptr;
-        return Status::IoError;
-    }
-
-    rc = xal_dinodes_retrieve(xal_);
-    if (!rc)
-        rc = xal_index(xal_);
-    if (rc) {
-        xal_close(xal_);
-        xal_ = nullptr;
-        xnvme_dev_close(dev_);
-        dev_ = nullptr;
-        return Status::IoError;
-    }
-    return Status::Ok;
+        opts.be = xbe;
+    return initialize(uri, mount, backend, opts);
 }
 
-Status XalContext::open(const std::string &mount,
-                        enum xal_backend backend,
+Status XalContext::open(const std::string &mount, enum xal_backend backend,
                         const char *xbe) {
     return open(kDefaultNamespace, mount, backend, xbe);
 }
 
-Status XalExtentResolver::refresh_index() {
-    if (!xal_)
+Status XalContext::initialize(const std::string &uri, const std::string &mount,
+                              enum xal_backend backend, xnvme_opts &opts) {
+    if (dev_ || mount.empty() || mount.size() > XAL_PATH_MAXLEN ||
+        !fs::path(mount).is_absolute())
         return Status::InvalidArg;
-    int rc = xal_dinodes_retrieve(xal_);
-    if (rc)
+    struct stat st{};
+    struct statfs fsinfo{};
+    if (::stat(mount.c_str(), &st) || ::statfs(mount.c_str(), &fsinfo))
         return Status::IoError;
-    rc = xal_index(xal_);
-    return rc ? Status::IoError : Status::Ok;
+    if (!S_ISDIR(st.st_mode) || fsinfo.f_type != XFS_SUPER_MAGIC)
+        return Status::InvalidArg;
+    std::error_code ec;
+    const auto part = fs::canonical("/sys/dev/block/" + std::to_string(major(st.st_dev)) +
+                                    ":" + std::to_string(minor(st.st_dev)), ec);
+    if (ec)
+        return Status::IoError;
+    std::unique_ptr<xnvme_dev, decltype(&xnvme_dev_close)> dev(
+        xnvme_dev_open(uri.c_str(), &opts), xnvme_dev_close);
+    if (!dev) {
+        std::perror("xnvme_dev_open");
+        return Status::IoError;
+    }
+    const auto *geo = xnvme_dev_get_geo(dev.get());
+    if (!geo || !geo->lba_nbytes || !geo->tbytes ||
+        (opts.homi_id && xnvme_dev_get_nsid(dev.get()) != opts.nsid))
+        return Status::IoError;
+    const auto parent = part.parent_path();
+    const auto name = parent.filename().string();
+    if (backend != XAL_BACKEND_FIEMAP ||
+        (opts.homi_id ? !std::regex_match(name, std::regex("ublkb[0-9]+"))
+                      : uri != "/dev/" + name))
+        return Status::InvalidArg;
+    NamespaceLayout layout;
+    auto status = scan_namespace(parent, geo->lba_nbytes, geo->tbytes, layout);
+    if (status != Status::Ok) {
+        std::fprintf(stderr, "Invalid namespace layout on %s (need 3 GiB DRAM + NAND)\n",
+                     name.c_str());
+        return status;
+    }
+    const auto &selected = layout.nand_partition;
+    if (selected.device_path != "/dev/" + part.filename().string()) {
+        std::fprintf(stderr, "NAND XFS must be mounted from %s\n", selected.device_path.c_str());
+        return Status::InvalidArg;
+    }
+    xal_opts xo{};
+    xo.be = backend;
+    xo.watch_mode = XAL_WATCHMODE_NONE;
+    if (backend == XAL_BACKEND_FIEMAP)
+        xo.mountpoint = mount.c_str();
+    struct xal *raw = nullptr;
+    int rc = xal_open(dev.get(), &raw, &xo);
+    if (rc)
+        return xal_error(rc);
+    std::unique_ptr<struct xal, decltype(&xal_close)> index(raw, xal_close);
+    const auto *sb = xal_get_sb(raw);
+    if (!sb || sb->lba_blksze != selected.lba_bytes)
+        return Status::Corruption;
+    if (opts.homi_id) {
+        status = verify_xfs(dev.get(), selected, *sb);
+        if (status != Status::Ok) {
+            std::fprintf(stderr, "XFS superblock verification failed for %s nsid=%u %s\n",
+                         uri.c_str(), opts.nsid, selected.device_path.c_str());
+            return status;
+        }
+    }
+    rc = xal_index(raw);
+    if (rc)
+        return xal_error(rc);
+    // No filesystem may claim the raw DRAM partition while this context lives.
+    // Do not format, mount or write the partition during discovery.
+    xo.watch_mode = XAL_WATCHMODE_READ_LEASE;
+    raw = nullptr;
+    rc = xal_open(dev.get(), &raw, &xo);
+    if (rc)
+        return xal_error(rc);
+    std::unique_ptr<struct xal, decltype(&xal_close)> lease(raw, xal_close);
+    int fd = ::open(layout.dram_partition.device_path.c_str(),
+                    O_RDONLY | O_EXCL | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        const auto err = errno;
+        std::perror("claim raw DRAM partition");
+        return xal_error(-err);
+    }
+    dram_fd_ = fd;
+    dev_ = dev.release();
+    xal_ = index.release();
+    lease_ = lease.release();
+    mount_ = mount;
+    uri_ = uri;
+    layout_ = std::move(layout);
+    dram_pool_ = std::make_shared<DramPool>(layout_);
+    std::printf("[KVSE] uri=%s nsid=%u homi_id=%u lba_bytes=%u\n"
+                "DRAM=%s CMD_lba=%llu slots=%llu DATA_lba=%llu DATA_4k=%llu\n"
+                "NAND=%s base_lba=%llu NAND_4k=%llu\n",
+                uri.c_str(), xnvme_dev_get_nsid(dev_), opts.homi_id, geo->lba_nbytes,
+                layout_.dram_partition.device_path.c_str(),
+                static_cast<unsigned long long>(layout_.cmd.base_lba),
+                static_cast<unsigned long long>(layout_.cmd.capacity_4k),
+                static_cast<unsigned long long>(layout_.dram.base_lba),
+                static_cast<unsigned long long>(layout_.dram.capacity_4k),
+                layout_.nand_partition.device_path.c_str(),
+                static_cast<unsigned long long>(layout_.nand.base_lba),
+                static_cast<unsigned long long>(layout_.nand.capacity_4k));
+    return Status::Ok;
 }
 
-Status XalExtentResolver::resolve_file(const std::string &path,
-                                       uint64_t expected,
+Status XalExtentResolver::refresh_index() {
+    return xal_ ? xal_error(xal_index(xal_)) : Status::InvalidArg;
+}
+
+Status XalExtentResolver::convert(struct xal *handle, const xal_extents *spans,
+                                  uint64_t expected, std::vector<PhysicalExtent> &out) const {
+    const auto *geo = dev_ ? xnvme_dev_get_geo(dev_) : nullptr;
+    const auto lba = partition_.lba_bytes;
+    if (!geo || !lba || geo->lba_nbytes != lba || kIoAlign % lba ||
+        partition_.start_lba > geo->tbytes / lba ||
+        partition_.lba_count > geo->tbytes / lba - partition_.start_lba ||
+        !spans || !spans->count || spans->count - 1 > UINT32_MAX - spans->extent_idx)
+        return Status::Corruption;
+
+    std::vector<PhysicalExtent> tmp;
+    uint64_t cursor = 0;
+    for (uint32_t i = 0; i < spans->count; ++i) {
+        const auto *e = xal_extent_at(handle, spans->extent_idx + i);
+        xal_extent_converted c{};
+        // e->start_offset counts filesystem blocks. Compare only converted bytes.
+        if (!e || (e->flag & (XAL_EXTENT_UNWRITTEN | XAL_EXTENT_NOADDR | XAL_EXTENT_SHARED)) ||
+            xal_extent_in_bytes(handle, e, &c) || c.unit != XAL_EXTENT_UNIT_BYTES ||
+            c.start_offset != cursor || !c.size || c.size > expected - cursor ||
+            !aligned(c.start_block) || !aligned(c.size))
+            return Status::Corruption;
+        const auto rel = c.start_block / lba;
+        const auto count = c.size / lba;
+        if (rel >= partition_.lba_count || count > partition_.lba_count - rel)
+            return Status::Corruption;
+        const auto absolute = partition_.start_lba + rel;
+        for (const auto &prev : tmp)
+            if (absolute < prev.namespace_lba + prev.namespace_lba_count &&
+                prev.namespace_lba < absolute + count)
+                return Status::Corruption;
+        tmp.push_back({cursor, c.size, absolute, count, e->flag});
+        cursor += c.size;
+    }
+    if (cursor != expected)
+        return Status::Corruption;
+    out = std::move(tmp);
+    return Status::Ok;
+}
+
+Status XalExtentResolver::resolve_file(const std::string &path, uint64_t expected,
                                        std::vector<PhysicalExtent> &out) {
-    out.clear(); // 清除旧结果，失败不残留
-
-    if (!xal_ || path.empty() || !aligned(expected))
+    out.clear();
+    if (!xal_ || path.empty() || !expected || !aligned(expected))
         return Status::InvalidArg;
-
-    const struct xnvme_geo *geo = xnvme_dev_get_geo(dev_);
-    if (!geo || !partition_.lba_count ||
-        !partition_.lba_bytes)
-        return Status::IoError;
-    const uint64_t lba_bytes = geo->lba_nbytes;
-    if (!lba_bytes || lba_bytes != partition_.lba_bytes ||
-        !geo->tbytes)
-        return Status::IoError;
-    const uint64_t ns_lba_end = geo->tbytes / lba_bytes;
-
     for (int retry = 0; retry < 8; ++retry) {
-        int seq = xal_get_seq_lock(xal_);
+        const int seq = xal_get_seq_lock(xal_);
         if (seq & 1)
             continue;
-
         struct xal_extents *spans = nullptr;
-        std::string mutable_path = path;
-        int rc = xal_get_extents(xal_, mutable_path.data(), &spans);
-        if (rc)
-            return rc == -ENOENT ? Status::NotFound : Status::IoError;
-        if (!spans || spans->count == 0)
-            return Status::IoError;
-
+        auto name = path;
+        int rc = xal_get_extents(xal_, name.data(), &spans);
         std::vector<PhysicalExtent> tmp;
-        uint64_t next_file_off = 0;
-        bool bad = false;
-
-        for (uint32_t i = 0; i < spans->count; ++i) {
-            auto *e = xal_extent_at(xal_, spans->extent_idx + i);
-            if (!e) {
-                bad = true;
-                break;
-            }
-            if (e->flag & (XAL_EXTENT_UNWRITTEN | XAL_EXTENT_NOADDR |
-                           XAL_EXTENT_SHARED)) {
-                bad = true;
-                break;
-            }
-
-            xal_extent_converted c{};
-            rc = xal_extent_in_bytes(xal_, e, &c);
-            if (rc || c.unit != XAL_EXTENT_UNIT_BYTES || c.size == 0 ||
-                e->start_offset != next_file_off ||
-                c.start_offset != e->start_offset ||
-                c.start_block % lba_bytes || c.size % lba_bytes) {
-                bad = true;
-                break;
-            }
-
-            // XAL 的 start_block/size 是字节；仅在 Resolver 边界转换成设备 LBA。
-            // XAL FIEMAP physical address is relative to the mounted
-            // partition. Convert it to Namespace absolute LBA.
-            const uint64_t partition_relative_lba =
-                c.start_block / lba_bytes;const uint64_t namespace_lba = c.start_block / lba_bytes;
-            const uint64_t namespace_lba_count = c.size / lba_bytes;
-            if (!namespace_lba_count ||
-                partition_relative_lba >= partition_.lba_count ||
-                namespace_lba_count >
-                    partition_.lba_count - partition_relative_lba ||
-                partition_.start_lba >
-                    UINT64_MAX - partition_relative_lba ||
-                next_file_off > UINT64_MAX - c.size) {
-                bad = true;
-                break;
-            }
-
-            const uint64_t namespace_lba =
-                partition_.start_lba + partition_relative_lba;
-
-            if (namespace_lba > UINT64_MAX - namespace_lba_count ||
-                namespace_lba >= ns_lba_end ||
-                namespace_lba_count > ns_lba_end - namespace_lba ||
-                namespace_lba < partition_.start_lba) {
-                bad = true;
-                break;
-            }
-            const uint64_t lba_last = namespace_lba + namespace_lba_count;
-            for (const auto &prior : tmp) {
-                const uint64_t prior_end =
-                    prior.namespace_lba + prior.namespace_lba_count;
-                if (namespace_lba < prior_end && prior.namespace_lba < lba_last) {
-                    bad = true;
-                    break;
-                }
-            }
-            if (bad)
-                break;
-            tmp.push_back({c.start_offset, c.size, namespace_lba,
-                           namespace_lba_count, e->flag});
-            next_file_off += c.size;
+        auto status = rc ? xal_error(rc) : convert(xal_, spans, expected, tmp);
+        if (seq == xal_get_seq_lock(xal_)) {
+            out = std::move(tmp);
+            return status;
         }
-
-        int seq2 = xal_get_seq_lock(xal_);
-        if (seq != seq2 || (seq2 & 1))
-            continue;
-
-        if (bad)
-            return Status::IoError;
-
-        // 精确覆盖校验：必须刚好等于预期长度，不能多、不能少、不能有空洞
-        if (next_file_off != expected)
-            return Status::Corruption;
-
-        out = std::move(tmp);
-        return Status::Ok;
     }
     return Status::Busy;
 }
 
+Status XalExtentResolver::resolve_prefix(const std::string &path, uint64_t bytes,
+                                         std::vector<PhysicalExtent> &out) {
+    // Persistent GPU plans require engine-owned, immutable chunks. The index
+    // is a snapshot, separate from the short-lived leases used for CPU I/O.
+    out.clear();
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || !bytes || !aligned(bytes) || bytes > size)
+        return Status::InvalidArg;
+    auto st = refresh_index();
+    if (st != Status::Ok)
+        return st;
+    st = resolve_file(path, size, out);
+    if (st != Status::Ok)
+        return st;
+    while (out.back().file_offset >= bytes)
+        out.pop_back();
+    auto &last = out.back();
+    last.length_bytes = bytes - last.file_offset;
+    last.namespace_lba_count = last.length_bytes / partition_.lba_bytes;
+    return Status::Ok;
+}
+
+Status XalExtentResolver::with_file(const std::string &path, uint64_t bytes,
+                                    bool write, const Visitor &visit) {
+    if (!bytes || !aligned(bytes) || !visit)
+        return Status::InvalidArg;
+    if (!lease_)
+        return IExtentResolver::with_file(path, bytes, write, visit);
+    const int fd = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return xal_error(-errno);
+    struct Guard {
+        int fd;
+        struct xal *handle;
+        xal_inode *inode{};
+        bool held{};
+        Status finish() {
+            int rc = held ? xal_extents_release(handle, inode) : 0;
+            int detach = inode ? xal_extents_detach_fd(handle, inode) : 0;
+            int closed = ::close(fd);
+            fd = -1;
+            return rc ? xal_error(rc) : (detach || closed ? Status::IoError : Status::Ok);
+        }
+        ~Guard() { if (fd >= 0) finish(); }
+    } guard{fd, lease_};
+    struct stat st{};
+    if (::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) != bytes)
+        return Status::VersionMismatch;
+    int rc = xal_extents_attach_fd(lease_, nullptr, fd, &guard.inode);
+    if (rc)
+        return xal_error(rc);
+    struct xal_extents *spans = nullptr;
+    rc = xal_extents_acquire(lease_, guard.inode, &spans);
+    if (rc)
+        return xal_error(rc);
+    guard.held = true;
+    std::vector<PhysicalExtent> extents;
+    Status status = convert(lease_, spans, bytes, extents);
+    // A raw write bypasses the page cache. Drain previous buffered writes
+    // and drop clean cached copies under the exclusive lease.
+    if (status == Status::Ok && write &&
+        (::fdatasync(fd) || ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)))
+        status = Status::IoError;
+    if (status == Status::Ok)
+        status = visit(extents);
+    const auto released = guard.finish();
+    return released == Status::Ok ? status : released;
+}
 } // namespace kvse
 #endif

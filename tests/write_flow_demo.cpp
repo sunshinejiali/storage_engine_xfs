@@ -1,4 +1,5 @@
 #include "kvstore/file_pool.hpp"
+#include "temp_dir.hpp"
 #include "kvstore/interfaces.hpp"
 #include "kvstore/l2p.hpp"
 #include "kvstore/metadata_log.hpp"
@@ -52,9 +53,8 @@ int main() {
     std::cout << "===== Start simulate full write flow demo =====" << std::endl;
 
     // 1. 准备元数据日志（临时文件）
-    const std::string meta_log_path = "/tmp/kvse_demo_meta.log";
-    std::filesystem::remove(meta_log_path);
-    std::filesystem::remove_all("/tmp/kvse_demo_pool");
+    demo::TempDir tmp;
+    const std::string meta_log_path = (tmp.path / "metadata.log").string();
     FileMetadataLog meta_log(meta_log_path);
     assert(meta_log.open() == Status::Ok);
 
@@ -73,8 +73,8 @@ int main() {
     rt.config.dram = {0x10000, 16384};
     rt.config.nand = {0x20000, 16384};
     rt.config.online = true;
-    rt.config.mountpoint = "/tmp";
-    rt.config.pool_dir = "/tmp/kvse_demo_pool";
+    rt.config.mountpoint = tmp.path.string();
+    rt.config.pool_dir = (tmp.path / "pool").string();
 
     XfsFilePool::Config pool_cfg;
     pool_cfg.directory = rt.config.pool_dir;

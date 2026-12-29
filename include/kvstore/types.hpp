@@ -147,6 +147,7 @@ struct DiskConfig {
     RegionConfig nand;
 
     bool online{true};
+    RegionConfig cmd{}; // 1024 contiguous 4 KiB slots in the DRAM partition
 };
 inline bool derive_cmd_region_range(const NamespaceRange &absolute,
                                     const RegionConfig &region,

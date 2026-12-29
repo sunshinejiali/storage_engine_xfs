@@ -1,8 +1,13 @@
 #include "kvstore/storage_engine.hpp"
+#include "kvstore/namespace_layout.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <limits>
+#ifdef KVSE_WITH_XAL
+#include <filesystem>
+#include <sys/stat.h>
+#endif
 
 namespace kvse {
 namespace {
@@ -39,6 +44,32 @@ struct BeginLog {
 constexpr uint32_t kCommitMagic = 0x4b56434du;
 constexpr uint16_t kCommitVersion = 1;
 } // namespace
+
+#ifdef KVSE_WITH_XAL
+Status StorageEngine::register_namespace(const XalContext &context, NodeId node, DevId dev,
+                                         const std::string &dir) {
+    if (!context.device() || !context.dram_pool() || !std::filesystem::path(dir).is_absolute())
+        return Status::InvalidArg;
+    struct stat mount{}, pool{};
+    if (::stat(context.mountpoint().c_str(), &mount) || ::stat(dir.c_str(), &pool) ||
+        !S_ISDIR(pool.st_mode) || pool.st_dev != mount.st_dev)
+        return Status::InvalidArg;
+    DiskRuntime runtime{};
+    context.layout().apply(runtime.config);
+    runtime.config.key = {node, dev, xnvme_dev_get_nsid(context.device())};
+    runtime.config.device_uri = context.uri();
+    runtime.config.mountpoint = context.mountpoint();
+    runtime.config.pool_dir = dir;
+    runtime.dram_pool = context.dram_pool();
+    auto nand = std::make_shared<XfsFilePool>(XfsFilePool::Config{dir});
+    auto status = nand->initialize();
+    if (status != Status::Ok)
+        return status;
+    runtime.nand_pool = std::move(nand);
+    runtime.xal = std::make_shared<XalExtentResolver>(context);
+    return register_disk(std::move(runtime));
+}
+#endif
 
 Status StorageEngine::register_disk(DiskRuntime r) {
     const auto &c = r.config;
@@ -123,7 +154,7 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
         chunks.push_back(cid);
 
         std::vector<PhysicalExtent> phys;
-        st = xal->resolve_file(path, request, phys);
+        st = pool->resolve_reserved(cid, path, request, *xal, phys);
         if (st != Status::Ok)
             return fail_and_rollback(st);
 

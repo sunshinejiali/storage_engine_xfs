@@ -8,7 +8,20 @@ This repository is a CPU-side implementation skeleton following `Storage_Engine_
 * Firmware owns CMD page consumption and DRAM<->NAND copy execution.
 * Storage Engine owns chunk-file reservation, XAL extent resolution, object-level write commit, authoritative CPU L2P, metadata journal, retirement and GC policy.
 
-## Important XAL model
+## Two partitions per namespace
+
+Run `kvse_layout /dev/nvme1n2` or `kvse_layout /dev/ublkb2` to inspect sysfs
+without touching the device. The second-highest partition number identifies
+the 3 GiB raw DRAM disk. Only [68,1600) MiB is allocatable. The preceding
+[64,68) MiB holds 1024 CMD pages. The highest partition number identifies
+NAND, with its base at the partition start. Mount XFS there only.
+
+Use `StorageEngine::register_namespace(context, node, dev, nand_pool_dir)`
+with an existing directory on that mount. A shared DramPool allocates raw
+DATA and XfsFilePool allocates NAND files. Keep the context alive and the
+partition table fixed throughout use. See [setup and tests](tests/mock_cw_cr_demo.md).
+
+## NAND XAL model
 
 XAL maps extents; it does not allocate XFS blocks. `XfsFilePool` therefore creates and preallocates fixed-size chunk files (`posix_fallocate`) first. `XalExtentResolver` indexes the XFS/FIEMAP view and resolves each extent with `xal_extent_in_bytes()`. It converts the resulting physical byte offset and length to Namespace LBA only at the resolver boundary. Extents carrying `UNWRITTEN`, `NOADDR` or `SHARED` are rejected. The file must remain immutable while its physical extents are published. Do not reuse, truncate, unlink or rewrite a committed chunk until its L2P mapping has been retired and all GPU readers have passed the safe epoch.
 
@@ -28,20 +41,30 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-XAL adapter build expects `xnvme` (0.8.0 or later) and `xal` pkg-config packages:
+For the aisio Meson trees, use the [HOMI, qublk and XFS test guide](tests/mock_cw_cr_demo.md).
 
 ```bash
-cmake -S . -B build -DKVSE_WITH_XAL=ON
-cmake --build build -j
+AISIO_ROOT=/home/keyvalue/wanglei/code/aisio bash tests/run_aisio.sh --test
 ```
 
-The `XalExtentResolver` expects a live `xnvme_dev` and `xal` opened against the same namespace. For a mounted XFS file pool, configure `xal_opts.be = XAL_BACKEND_FIEMAP`, `watch_mode = XAL_WATCHMODE_NONE`, and `mountpoint` to the XFS mount. Open the xNVMe device on the namespace that backs that mount. For a detached-driver path, use the XFS backend and the matching xNVMe URI; the filesystem should not be concurrently modified by a kernel mount.
+For installed builds, use pkg-config packages with the same HOMI and XAL lease APIs.
+
+```bash
+cmake -S . -B build-xal -DKVSE_WITH_XAL=ON
+cmake --build build-xal -j
+ctest --test-dir build-xal --output-on-failure
+```
+
+Use XalContext::open_homi({bdf, nsid, homi_id}, mountpoint) on mounted qublk
+XFS. Use XalContext::open for native namespaces. Construct XalExtentResolver
+from the context to keep the NONE index separate from the unindexed lease
+handle used by synchronous dw/dr. The context must outlive all users.
 
 ## Current implementation status
 
 Implemented: file pool preallocation, XAL lookup/sequence-lock validation, extent-to-LBA conversion, all-or-nothing multi-extent reservation, begin/write-done object transaction, L2P epoch publication interface, append-only checksummed metadata records, CMD ABI layout and packet range checks.
 
-Integration work still required before production: persistent chunk inventory policy; production GPU mirror publisher; xNVMe device lifecycle/queue adapter; CMD slot allocator/transport and packet completion state machine; offload planner and GC gated by GPU safe_epoch; request deduplication persistence; and hardware validation of the XAL/firmware path. Do not enable data-path writes until these are completed.
+Integration work still required before production: persistent chunk inventory policy; production GPU mirror publisher; CMD slot allocator/transport and packet completion state machine; offload planner and GC gated by GPU safe_epoch; request deduplication persistence; and hardware validation of the XAL/firmware path. Do not enable data-path writes until these are completed.
 
 ## API use
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "types.hpp"
 #include <memory>
+#include <functional>
 namespace kvse {
 struct PhysicalExtent {
     uint64_t file_offset{};
@@ -14,17 +15,37 @@ struct PhysicalExtent {
 };
 class IExtentResolver {
 public:
+    using Visitor = std::function<Status(const std::vector<PhysicalExtent> &)>;
     virtual ~IExtentResolver() = default;
     virtual Status refresh_index() = 0;
     virtual Status resolve_file(const std::string &absolute_path,
                                 uint64_t expected_bytes,
                                 std::vector<PhysicalExtent> &out) = 0;
+    // An allocation can be shorter than the preallocated file.
+    virtual Status resolve_prefix(const std::string &path, uint64_t bytes,
+                                  std::vector<PhysicalExtent> &out) {
+        return resolve_file(path, bytes, out);
+    }
+    // Synchronous visitor. Implementations may pin mappings until it returns.
+    virtual Status with_file(const std::string &path, uint64_t bytes,
+                             bool /*write*/, const Visitor &visit) {
+        std::vector<PhysicalExtent> extents;
+        Status st = refresh_index();
+        if (st == Status::Ok)
+            st = resolve_file(path, bytes, extents);
+        return st == Status::Ok ? visit(extents) : st;
+    }
 };
 class IFilePool {
 public:
     virtual ~IFilePool() = default;
     virtual Status acquire(uint64_t min_bytes, ChunkId &id,
                            std::string &path) = 0;
+    virtual Status resolve_reserved(ChunkId, const std::string &path, uint64_t bytes,
+                                    IExtentResolver &resolver,
+                                    std::vector<PhysicalExtent> &out) {
+        return resolver.resolve_prefix(path, bytes, out);
+    }
     virtual Status release(ChunkId id) = 0;
     virtual Status mark_committed(ChunkId id) = 0;
     virtual Status mark_retired(ChunkId id) = 0;

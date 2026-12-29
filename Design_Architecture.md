@@ -17,12 +17,12 @@ CPU会通过调用xal(底层XFS)来进行磁盘的分配。由于数据写入完
 
 权威 L2P 为 object_id → stored_bytes、map_epoch、可选 DRAM 段表、可选 NAND 段表。每个段能定位到 DiskKey、真实 namespace LBA 和对象内偏移。DiskKey 唯一标识节点上的 NVMe namespace。
 启动扫描和热插拔。
-1. CPU 枚举节点上已就绪的 NVMe namespace，选择约定分区（默认 P6），读取分区起点、长度和 namespace LBA 大小。将布局登记到 DiskSpaceMeta。
+1. CPU 枚举节点上已就绪的 NVMe namespace，按分区号从小到大排序，选倒数第二个作为 DRAM_DISK，最后一个作为 NAND，读取分区起点、长度和 namespace LBA 大小。将布局登记到 DiskSpaceMeta。
 2. 启动扫描和 udev add 事件复用相同的校验与注册逻辑。监听与扫描之间的事件须补处理；同一设备实例的重复 add 保留原分配表。remove 时标记 offline，禁止新分配和新 I/O，撤下受影响的映射，隔离旧队列并排空后释放原实例记录。
-3. P6 起点后跳过 128 MiB，再划出 4 MiB CMD 和  （1.5GiB - 4MiB）DRAM DATA。P4跳过4MiB至末端为 NAND。各区间使用半开区间，初始化时检查对齐、容量和边界。
+3. DRAM_DISK 总长 3072 MiB，按分区内 MiB 划分为 [0,64) 保留、[64,68) CMD、[68,1600) DRAM DATA 和 [1600,3072) 保留。NAND 从自身分区起点开始。各区间使用半开区间，初始化时检查对齐、容量和边界。
 
 4. L2P使用GPU VRAM mirror路径，不依赖UVM，适配没有UVM的卡。
-5. Storage Engine 不再直接管理裸盘 LBA；管理 xfs 文件池，LBA 由 xnvme/xal 从文件后端解析 / 分配。上层 client 按 latent-kv /indexer-key 粒度生成固定大小 `obj-chunk`；引擎从预分配好的 `file-pool` 分配 chunk 文件。
+5. DRAM DATA 使用裸区分配器，NAND 使用 XFS 文件池，文件的物理位置通过 XAL 解析。上层 client 按 latent-kv /indexer-key 粒度生成固定大小 `obj-chunk`；引擎按目标介质预留数据块或 chunk 文件。
 
 
 ```C++
@@ -63,14 +63,14 @@ struct LbaRange {
 struct NvmePartitionInfo {
     DiskKey disk;
     uint32_t lba_size_bytes;    // 当前 ns 的 LBA 粒度：512 / 4096 B
-    LbaRange partition_lba, cmd_lba, dram_data_lba, nand_lba;
+    LbaRange dram_partition_lba, nand_partition_lba, cmd_lba, dram_data_lba, nand_lba;
     bool online;
 };
 struct DiskSpaceMeta;     // 第六节定义
 class NvmeDiskInventory {
 public:
     ~NvmeDiskInventory(); // 在 DiskSpaceMeta 完整定义后实现
-    // 扫描本节点全部就绪 NVMe，输出所有合法 P6 分区信息
+    // 扫描本节点全部就绪 NVMe，输出每个 namespace 的 DRAM 和 NAND 分区信息
     Status ScanAllNvmePartitions(std::vector<NvmePartitionInfo>& out);
     // 单设备路径扫描校验，udev add 时复用
     Status ScanSingleNvme(const std::string& dev_path, NvmePartitionInfo& out);
@@ -212,7 +212,7 @@ enum dram_rsp_stu : uint8_t {
 };
 ```
 
-NAND 默认在P4区，偏移4MiB，起点为 0x950700。CPU 的 64 位 LBA 在编码为 packet 的 32 位地址前，须按固件地址单位换算，并检查首尾均不越界。data_size 的计量单位始终为 4 KiB。
+NAND 的基址为最后一个分区的起始 LBA，额外偏移为 0。文件 extent 从分区内地址换算到绝对 LBA 时只加一次分区起点。CPU 的 64 位 LBA 在编码为 packet 的 32 位地址前，须按固件地址单位换算，并检查首尾均不越界。data_size 的计量单位始终为 4 KiB。
 1. DRAM DATA 空闲量低于低水位时，CPU 选择对象，优先选已有同内容 NAND 后备的对象，其余按进入 DRAM 的时间做 FIFO。只有 NAND 的对象直接结束。
 2. 已有有效 NAND 后备时，直接发布 NAND-only，并登记整个旧 DRAM 段表退役。此次 Offload 不写 CMD 页。
 3. 只有 DRAM 时，固定源段、预留同盘 NAND 目标段。按源与目标的连续边界和对象逻辑偏移配对，生成一个或多个 W packet。一页可装多个对象，一个对象也可跨多页。先登记每个对象全部计划片数。页满 126 条或本批结束时写完整 4096 B，pkt_sum 填有效条数；尾页可只装一条。
@@ -391,7 +391,7 @@ struct SharedGpuL2pRegion {
 
 ## 九、NVMe SSD 模块详细设计
 - CMD 区固定 4 MiB，共 1024 个 4 KiB 页槽。一页 64 B 页头，最多 126 个 32 B packet。盘按 pkt_sum 处理有效项，校验范围和方向；在该 packet 的所有子 I/O 终止后写回 rsp_stu。提交 CMD 页的完成只代表页写入完成。
-- DRAM DATA 区固定 1.5GB - 4MiB，与 CMD 区合计 1.5GB。按整对象请求分配，可优先连续分配，也可使用同介质多个 extent。满 64-token 对象可用常见尺寸槽；尾对象按实际长度对齐。前台写和 Load 共享 DATA 空间，Load 受写保留水位限制。
+- DRAM DATA 区固定 1532 MiB，与 CMD 区合计 1536 MiB。按整对象请求分配，可优先连续分配，也可使用同介质多个 extent。满 64-token 对象可用常见尺寸槽；尾对象按实际长度对齐。前台写和 Load 共享 DATA 空间，Load 受写保留水位限制。
 - NAND 区和DRAM区，由GPU确认数据直接分配在DRAM上还是NAND上。
 - 固件联调边界包括 packet 地址字段使用的 LBA 单位及基址、设备字节序、page_crc 的覆盖和回填规则、page_use 页交接顺序、轮询可见性与复位排空保证。保留字节清零；这些约定在设备适配层统一实现
 

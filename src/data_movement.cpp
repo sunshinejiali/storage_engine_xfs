@@ -17,7 +17,7 @@ namespace kvse {
 namespace {
 Status run_cmd(ICmdTransport &transport, const CmdTransferConfig &cfg,
                uint8_t command) {
-    if (!cfg.lba_size || !cfg.dram_capacity_4k || !cfg.nand_capacity_4k ||
+    if (cfg.slot >= NamespaceLayout::cmd_slots || !cfg.lba_size || !cfg.dram_capacity_4k || !cfg.nand_capacity_4k ||
         cfg.completion_timeout_ms == 0)
         return Status::InvalidArg;
 
@@ -114,67 +114,77 @@ Status transfer_file(IExtentResolver &resolver, XnvmeDeviceIo &device,
     if (file_offset > file_size || bytes > file_size - file_offset)
         return Status::InvalidArg;
 
-    status = resolver.refresh_index();
-    if (status != Status::Ok)
-        return status;
+    return resolver.with_file(path, file_size, write,
+                              [&](const std::vector<PhysicalExtent> &extents) {
+        const uint64_t request_end = file_offset + bytes;
+        uint64_t covered = file_offset;
+        auto *user = static_cast<uint8_t *>(buffer);
+        for (const auto &extent : extents) {
+            if (extent.length_bytes == 0 ||
+                extent.file_offset > UINT64_MAX - extent.length_bytes)
+                return Status::Corruption;
+            const uint64_t extent_end = extent.file_offset + extent.length_bytes;
+            const uint64_t begin = std::max(file_offset, extent.file_offset);
+            const uint64_t end = std::min(request_end, extent_end);
+            if (begin >= end)
+                continue;
+            if (begin != covered || (begin - extent.file_offset) % lba_bytes ||
+                (end - begin) % lba_bytes)
+                return Status::Corruption;
 
-    std::vector<PhysicalExtent> extents;
-    status = resolver.resolve_file(path, file_size, extents);
-    if (status != Status::Ok)
-        return status;
+            uint64_t lba = extent.namespace_lba +
+                           (begin - extent.file_offset) / lba_bytes;
+            uint64_t remaining_lbas = (end - begin) / lba_bytes;
+            uint64_t buffer_offset = begin - file_offset;
+            while (remaining_lbas) {
+                const uint32_t count = static_cast<uint32_t>(
+                    std::min<uint64_t>(remaining_lbas, 65536));
+                const size_t chunk_bytes = static_cast<size_t>(count) * lba_bytes;
+                status = write ? device.write(lba, count, user + buffer_offset)
+                               : device.read(lba, count, user + buffer_offset);
+                if (status != Status::Ok)
+                    return status;
 
-    const uint64_t request_end = file_offset + bytes;
-    uint64_t covered = file_offset;
-    auto *user = static_cast<uint8_t *>(buffer);
-    for (const auto &extent : extents) {
-        if (extent.length_bytes == 0 ||
-            extent.file_offset > UINT64_MAX - extent.length_bytes)
-            return Status::Corruption;
-        const uint64_t extent_end = extent.file_offset + extent.length_bytes;
-        const uint64_t begin = std::max(file_offset, extent.file_offset);
-        const uint64_t end = std::min(request_end, extent_end);
-        if (begin >= end)
-            continue;
-        if (begin != covered || (begin - extent.file_offset) % lba_bytes ||
-            (end - begin) % lba_bytes)
-            return Status::Corruption;
-
-        uint64_t lba = extent.namespace_lba +
-                       (begin - extent.file_offset) / lba_bytes;
-        uint64_t remaining_lbas = (end - begin) / lba_bytes;
-        uint64_t buffer_offset = begin - file_offset;
-        while (remaining_lbas) {
-            const uint32_t count = static_cast<uint32_t>(
-                std::min<uint64_t>(remaining_lbas, 65536));
-            const size_t chunk_bytes = static_cast<size_t>(count) * lba_bytes;
-            void *aligned_buffer = nullptr;
-            if (::posix_memalign(&aligned_buffer, kIoAlign, chunk_bytes) != 0)
-                return Status::IoError;
-
-            if (write)
-                std::memcpy(aligned_buffer, user + buffer_offset, chunk_bytes);
-            status = write ? device.write(lba, count, aligned_buffer)
-                           : device.read(lba, count, aligned_buffer);
-            if (status == Status::Ok && !write)
-                std::memcpy(user + buffer_offset, aligned_buffer, chunk_bytes);
-            std::free(aligned_buffer);
-            if (status != Status::Ok)
-                return status;
-
-            lba += count;
-            remaining_lbas -= count;
-            buffer_offset += chunk_bytes;
-            covered += chunk_bytes;
+                lba += count;
+                remaining_lbas -= count;
+                buffer_offset += chunk_bytes;
+                covered += chunk_bytes;
+            }
         }
-    }
-    if (covered != request_end)
-        return Status::Corruption;
-    return write ? device.flush() : Status::Ok;
+        if (covered != request_end)
+            return Status::Corruption;
+        return write ? device.flush() : Status::Ok;
+    });
 }
 #endif
 } // namespace
 
 #ifdef KVSE_WITH_XAL
+static Status dram_io(const XalContext &context, uint64_t offset, void *data,
+                      size_t bytes, bool write) {
+    const auto &layout = context.layout();
+    NamespaceRange range{};
+    if (!context.device() || !data || !aligned(bytes) ||
+        layout.dram_range(offset, bytes / kIoAlign, range) != Status::Ok ||
+        range.lba_count > UINT32_MAX)
+        return Status::InvalidArg;
+    const auto scale = kIoAlign / layout.dram_partition.lba_bytes;
+    XnvmeDeviceIo io(context.device(), layout.dram.base_lba, layout.dram.capacity_4k * scale);
+    const auto count = static_cast<uint32_t>(range.lba_count);
+    if (!write)
+        return io.read(range.start_lba, count, data);
+    auto status = io.write(range.start_lba, count, data);
+    return status == Status::Ok ? io.flush() : status;
+}
+
+Status dw(const XalContext &context, uint64_t offset, const void *data, size_t bytes) {
+    return dram_io(context, offset, const_cast<void *>(data), bytes, true);
+}
+
+Status dr(const XalContext &context, uint64_t offset, void *data, size_t bytes) {
+    return dram_io(context, offset, data, bytes, false);
+}
+
 Status dw(IExtentResolver &resolver, XnvmeDeviceIo &device,
           const std::string &path, uint64_t offset, const void *data,
           size_t bytes) {
@@ -188,6 +198,30 @@ Status dr(IExtentResolver &resolver, XnvmeDeviceIo &device,
     return transfer_file(resolver, device, path, offset, data, bytes, false);
 }
 #endif
+
+Status make_cmd_transfer(const NamespaceLayout &layout, DiskKey key, uint16_t slot,
+                         NamespaceRange dram, NamespaceRange nand, CmdTransferConfig &out) {
+    out = {};
+    CmdRegionRange d{}, n{};
+    NamespaceRange page{};
+    const auto unit = layout.dram_partition.lba_bytes;
+    if (layout.cmd_page(slot, page) != Status::Ok ||
+        !derive_cmd_region_range(dram, layout.dram, unit, d) ||
+        !derive_cmd_region_range(nand, layout.nand, unit, n) ||
+        d.count_4k != n.count_4k || d.count_4k > UINT32_MAX ||
+        d.offset_4k > UINT32_MAX || n.offset_4k > UINT32_MAX ||
+        d.count_4k - 1 > UINT32_MAX - d.offset_4k ||
+        n.count_4k - 1 > UINT32_MAX - n.offset_4k)
+        return Status::InvalidArg;
+    out.disk = key;
+    out.slot = slot;
+    out.dram_lba = static_cast<uint32_t>(d.offset_4k);
+    out.nand_lba = static_cast<uint32_t>(n.offset_4k);
+    out.lba_size = static_cast<uint32_t>(d.count_4k);
+    out.dram_capacity_4k = layout.dram.capacity_4k;
+    out.nand_capacity_4k = layout.nand.capacity_4k;
+    return Status::Ok;
+}
 
 Status cw(ICmdTransport &transport, const CmdTransferConfig &config) {
     return run_cmd(transport, config, dram_cmd_write);

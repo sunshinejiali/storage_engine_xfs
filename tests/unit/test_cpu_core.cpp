@@ -1,49 +1,11 @@
-#include "kvstore/interfaces.hpp"
-#include "kvstore/types.hpp"
+#include "kvstore/file_pool.hpp"
+#include "../temp_dir.hpp"
 #include <iostream>
-#include <mutex>
-#include <unordered_map>
-
-namespace kvse {
-class XfsFilePool final : public IFilePool {
-public:
-    struct Config {
-        std::string directory;
-        uint64_t chunk_bytes{4 * 1024 * 1024};
-        uint32_t max_chunks{1024};
-    };
-    explicit XfsFilePool(Config cfg);
-    Status initialize();
-    Status recover_committed(ChunkId id) override;
-    Status acquire(uint64_t min_bytes, ChunkId &id, std::string &path) override;
-    Status release(ChunkId id) override;
-    Status mark_committed(ChunkId id) override;
-    Status mark_retired(ChunkId id) override;
-
-private:
-    enum class State : uint8_t {
-        Free,
-        Reserved,
-        Committed,
-        Retired,
-        Quarantined
-    };
-    struct Chunk {
-        std::string path;
-        uint64_t bytes{};
-        State state{State::Free};
-    };
-    Config cfg_;
-    std::mutex mu_;
-    std::unordered_map<ChunkId, Chunk> chunks_;
-    ChunkId next_{1};
-    bool initialized_{};
-};
-}
 
 int main() {
     kvse::XfsFilePool::Config cfg;
-    cfg.directory = "./pool_chunks";
+    demo::TempDir tmp;
+    cfg.directory = tmp.path.string();
     cfg.chunk_bytes = 4 * 1024 * 1024;
     cfg.max_chunks = 1024;
 
@@ -82,4 +44,3 @@ int main() {
     std::cout << "demo done\n";
     return 0;
 }
-
