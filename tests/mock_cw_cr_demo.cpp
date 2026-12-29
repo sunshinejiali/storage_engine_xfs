@@ -99,12 +99,14 @@ int main(int argc, char **argv) {
         return 1;
 
     XalContext context;
-    if (!check(context.open(device_uri, mountpoint, XAL_BACKEND_FIEMAP),
+    if (!check(context.open(mountpoint, XAL_BACKEND_FIEMAP),
                "open xNVMe device + XAL FIEMAP context"))
         return 1;
-    XalExtentResolver resolver(context.device(), context.handle());
-    XnvmeDeviceIo device(context.device());
-
+    XalExtentResolver resolver(context.device(), context.handle(),
+                         context.partition());
+    XnvmeDeviceIo device(context.device(),
+                         context.partition().start_lba,
+                         context.partition().lba_count);
     // 1) dw -> dr verifies direct xNVMe write/read against XAL-resolved XFS extents.
     std::vector<uint8_t> original(bytes), readback(bytes);
     fill_pattern(original, 0x2d);

@@ -5,7 +5,7 @@
 #include "kvstore/xal_extent_resolver.hpp"
 
 #ifdef KVSE_WITH_XAL
-#include <xnvme.h>
+#include <libxnvme.h>
 #endif
 
 #include <cstdlib>
@@ -50,13 +50,13 @@ int main(int argc, char **argv) {
                      " <nand-base-lba> <nand-capacity-4k>\n";
         return 2;
     }
-    const std::string device_uri = argv[1];
+    const std::string device_uri = XalContext::kDefaultNamespace;
     const std::string mountpoint = argv[2];
     const std::string pool_root = argv[3];
     const auto parse = [](const char *v) { return std::strtoull(v, nullptr, 0); };
 
     kvse::XalContext context;
-    auto status = context.open(device_uri, mountpoint, XAL_BACKEND_FIEMAP);
+    auto status = context.open(mountpoint, XAL_BACKEND_FIEMAP);
     if (status != kvse::Status::Ok) {
         std::cerr << "XAL open failed\n";
         return 1;
@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     }
 
     auto resolver = std::make_shared<kvse::XalExtentResolver>(
-        context.device(), context.handle());
+        context.device(), context.handle(), context.partition());
     kvse::FileMetadataLog log(pool_root + "/metadata.log");
     if (log.open() != kvse::Status::Ok) {
         std::cerr << "metadata log open failed\n";

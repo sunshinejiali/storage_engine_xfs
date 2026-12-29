@@ -4,8 +4,31 @@
 namespace kvse {
 Status XnvmeDeviceIo::transfer(bool wr, uint64_t lba, uint32_t count,
                                void *data) {
-    if (!dev_ || !data || !count)
+    if (!dev_ || !data || !count || !partition_lba_count_)
         return Status::InvalidArg;
+    
+    const auto *geo = xnvme_dev_get_geo(dev_);
+    if (!geo || !geo->lba_nbytes || !geo->tbytes)
+        return Status::IoError;
+
+    const uint64_t namespace_lbas =
+        geo->tbytes / geo->lba_nbytes;
+
+    // Namespace boundary.
+    if (lba >= namespace_lbas ||
+        count > namespace_lbas - lba)
+        return Status::InvalidArg;
+
+    // Selected partition boundary.
+    if (lba < partition_start_lba_)
+        return Status::InvalidArg;
+
+    const uint64_t relative_lba = lba - partition_start_lba_;
+
+    if (relative_lba >= partition_lba_count_ ||
+        count > partition_lba_count_ - relative_lba)
+        return Status::InvalidArg;
+        
     uint32_t nsid = xnvme_dev_get_nsid(dev_);
     uint32_t done = 0;
     while (done < count) {
@@ -16,13 +39,13 @@ Status XnvmeDeviceIo::transfer(bool wr, uint64_t lba, uint32_t count,
                                  static_cast<uint16_t>(n - 1),
                                  static_cast<const uint8_t *>(data) +
                                      static_cast<size_t>(done) *
-                                         xnvme_dev_get_geo(dev_)->lba_nbytes,
+                                         geo->lba_nbytes,
                                  nullptr)
                : xnvme_nvm_read(&ctx, nsid, lba + done,
                                 static_cast<uint16_t>(n - 1),
                                 static_cast<uint8_t *>(data) +
                                     static_cast<size_t>(done) *
-                                        xnvme_dev_get_geo(dev_)->lba_nbytes,
+                                        geo->lba_nbytes,
                                 nullptr);
         if (rc || xnvme_cmd_ctx_cpl_status(&ctx))
             return Status::IoError;
