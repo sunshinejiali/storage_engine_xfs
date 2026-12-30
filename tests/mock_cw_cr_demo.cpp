@@ -13,25 +13,8 @@ using namespace kvse;
 extern "C" ICmdTransport *kvse_create_cmd_transport_for_layout(
     xnvme_dev *, const NamespaceLayout *) __attribute__((weak));
 
-int main(int argc, char **argv) {
-    if (argc == 1)
-        return 77;
-    if ((argc != 10 && argc != 13) || std::string_view(argv[9]) != "--dram-rw") {
-        std::cerr << "usage: " << argv[0]
-                  << " <namespace|BDF> <NAND-XFS-mount> <pool-dir> <node> <dev>"
-                     " <slot> <dram-offset-4k> <blocks-4k> --dram-rw [--homi <nsid> <id>]\n";
-        return 2;
-    }
-    DiskKey key{};
-    uint16_t slot;
-    uint32_t offset, blocks;
-    if (!demo::number(argv[4], key.node) || !demo::number(argv[5], key.dev) ||
-        !demo::number(argv[6], slot) || !demo::number(argv[7], offset) ||
-        !demo::number(argv[8], blocks) || !blocks || blocks > 65536)
-        return 2;
-    XalContext ctx;
-    if (!demo::open(ctx, argc, argv, 10))
-        return 1;
+static int run(XalContext &ctx, const std::string &pool_dir, DiskKey key, uint16_t slot,
+               uint32_t offset, uint32_t blocks) {
     key.ns = xnvme_dev_get_nsid(ctx.device());
     const auto &layout = ctx.layout();
     NamespaceRange dram{}, page{};
@@ -57,13 +40,13 @@ int main(int argc, char **argv) {
         return 77;
     // Never use an arbitrary NAND offset on mounted XFS. Reserve a new file
     // and hold its write lease until both firmware commands complete.
-    XfsFilePool pool({argv[3], bytes});
+    XfsFilePool pool({pool_dir, bytes});
     ChunkId id{};
     std::string file;
     struct stat dir{}, mount{};
-    if (!std::filesystem::path(argv[3]).is_absolute() ||
-        pool.initialize() != Status::Ok || ::stat(argv[3], &dir) ||
-        ::stat(argv[2], &mount) || dir.st_dev != mount.st_dev ||
+    if (!std::filesystem::path(pool_dir).is_absolute() ||
+        pool.initialize() != Status::Ok || ::stat(pool_dir.c_str(), &dir) ||
+        ::stat(ctx.mountpoint().c_str(), &mount) || dir.st_dev != mount.st_dev ||
         pool.acquire(bytes, id, file) != Status::Ok)
         return 1;
     XalExtentResolver resolver(ctx);
@@ -93,4 +76,38 @@ int main(int argc, char **argv) {
     if (rc != Status::Ok || verify != original)
         return 1;
     std::cout << "[PASS] DRAM -> NAND -> DRAM payload verified\n";
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 1)
+        return 77;
+    if (argc == 6 && std::string_view(argv[1]) == "--scan" &&
+        std::string_view(argv[5]) == "--dram-rw") {
+        uint16_t slot;
+        uint32_t offset, blocks;
+        if (!demo::number(argv[2], slot) || !demo::number(argv[3], offset) ||
+            !demo::number(argv[4], blocks) || !blocks || blocks > 65536)
+            return 2;
+        return demo::for_each_ublk([&](XalContext &ctx, const std::string &pool, DevId id) {
+            return run(ctx, pool, {0, id, 0}, slot, offset, blocks);
+        });
+    }
+    if ((argc != 10 && argc != 13) || std::string_view(argv[9]) != "--dram-rw") {
+        std::cerr << "usage: " << argv[0] << " --scan <slot> <dram-offset-4k> <blocks-4k> --dram-rw\n       " << argv[0]
+                  << " <namespace|BDF> <NAND-XFS-mount> <pool-dir> <node> <dev>"
+                     " <slot> <dram-offset-4k> <blocks-4k> --dram-rw [--homi <nsid> <id>]\n";
+        return 2;
+    }
+    DiskKey key{};
+    uint16_t slot;
+    uint32_t offset, blocks;
+    if (!demo::number(argv[4], key.node) || !demo::number(argv[5], key.dev) ||
+        !demo::number(argv[6], slot) || !demo::number(argv[7], offset) ||
+        !demo::number(argv[8], blocks) || !blocks || blocks > 65536)
+        return 2;
+    XalContext ctx;
+    if (!demo::open(ctx, argc, argv, 10))
+        return 1;
+    return run(ctx, argv[3], key, slot, offset, blocks);
 }

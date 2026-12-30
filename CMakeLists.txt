@@ -15,6 +15,7 @@ set(KVSE_CMD_TRANSPORT_LIBRARIES "" CACHE STRING "Libraries required by the plat
 add_library(kv_storage_engine
   src/file_pool.cpp
   src/namespace_layout.cpp
+  src/ublk_discovery.cpp
   src/dram_pool.cpp
   src/xal_extent_resolver.cpp
   src/l2p.cpp
@@ -62,6 +63,10 @@ target_link_libraries(kvse_layout PRIVATE kv_storage_engine)
 
 if(KVSE_BUILD_TESTS)
   enable_testing()
+  add_executable(kvse_ublk_discovery tests/unit/test_ublk_discovery.cpp)
+  target_link_libraries(kvse_ublk_discovery PRIVATE kv_storage_engine)
+  add_test(NAME kvse_ublk_discovery COMMAND kvse_ublk_discovery)
+
   add_executable(kvse_partition tests/unit/test_namespace_layout.cpp)
   target_link_libraries(kvse_partition PRIVATE kv_storage_engine)
   add_test(NAME kvse_partition COMMAND kvse_partition)
@@ -93,7 +98,7 @@ if(KVSE_BUILD_TESTS)
     # 1. xal_chunk_demo
     add_executable(kvse_xal_chunk_demo tests/xal_chunk_demo.cpp)
     target_link_libraries(kvse_xal_chunk_demo PRIVATE kv_storage_engine)
-    add_test(NAME kvse_xal_chunk_demo COMMAND kvse_xal_chunk_demo)
+    add_test(NAME kvse_xal_chunk_demo COMMAND kvse_xal_chunk_demo --scan)
     set_tests_properties(kvse_xal_chunk_demo PROPERTIES
       DISABLED TRUE
       LABELS "requires_hardware;requires_nvme_xfs"
@@ -104,7 +109,7 @@ if(KVSE_BUILD_TESTS)
     target_link_libraries(kvse_xal_storage_engine_demo PRIVATE kv_storage_engine)
     
     # 注册测试，同样因为依赖 NVMe+XFS 硬件环境，标记为 DISABLED 需要手动执行
-    add_test(NAME kvse_xal_storage_engine_demo COMMAND kvse_xal_storage_engine_demo)
+    add_test(NAME kvse_xal_storage_engine_demo COMMAND kvse_xal_storage_engine_demo --scan)
     set_tests_properties(kvse_xal_storage_engine_demo PROPERTIES
       DISABLED TRUE
       LABELS "requires_hardware;requires_nvme_xfs"

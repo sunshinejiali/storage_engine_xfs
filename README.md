@@ -10,14 +10,21 @@ This repository is a CPU-side implementation skeleton following `Storage_Engine_
 
 ## Two partitions per namespace
 
-Run `kvse_layout /dev/nvme1n2` or `kvse_layout /dev/ublkb2` to inspect sysfs
-without touching the device. The second-highest partition number identifies
+Run `./build/kvse_layout` to list all `/dev/ublkbN` block namespaces in
+numeric order. No disk arguments are needed. `--check` also requires one
+writable XFS mount and an unambiguous upcie qublk mapping on every disk.
+The optional explicit namespace path still works for single-disk inspection. The second-highest partition number identifies
 the 3 GiB raw DRAM disk. Only [68,1600) MiB is allocatable. The preceding
 [64,68) MiB holds 1024 CMD pages. The highest partition number identifies
 NAND, with its base at the partition start. Mount XFS there only.
 
-Use `StorageEngine::register_namespace(context, node, dev, nand_pool_dir)`
-with an existing directory on that mount. A shared DramPool allocates raw
+Use `kvse::discover_ublks(disks)` to get all layouts, including per-disk errors.
+For each ready entry open a separate `XalContext` with `context.open_ublk(disk)`,
+then call `engine.register_namespace(context, node, disk.id, nand_pool_dir)`
+with an existing pool directory on that disk's NAND mount. Keep all contexts
+alive until engine shutdown. The kernel dev-id distinguishes disks sharing an
+NSID. Do not replay metadata after dev-id reassignment without verifying the
+original namespace identities. A shared DramPool allocates raw
 DATA and XfsFilePool allocates NAND files. Keep the context alive and the
 partition table fixed throughout use. See [setup and tests](tests/mock_cw_cr_demo.md).
 
@@ -44,7 +51,9 @@ ctest --test-dir build --output-on-failure
 For the aisio Meson trees, use the [HOMI, qublk and XFS test guide](tests/mock_cw_cr_demo.md).
 
 ```bash
-AISIO_ROOT=/home/keyvalue/wanglei/code/aisio bash tests/run_aisio.sh --test
+cmake -S . -B build -DKVSE_WITH_XAL=ON -DKVSE_AISIO_ROOT="$PWD/.." -DKVSE_BUILD_TESTS=ON
+bash tests/kvse-real-test.sh software
+bash tests/kvse-real-test.sh check
 ```
 
 For installed builds, use pkg-config packages with the same HOMI and XAL lease APIs.
@@ -55,8 +64,7 @@ cmake --build build-xal -j
 ctest --test-dir build-xal --output-on-failure
 ```
 
-Use XalContext::open_homi({bdf, nsid, homi_id}, mountpoint) on mounted qublk
-XFS. Use XalContext::open for native namespaces. Construct XalExtentResolver
+Use `XalContext::open_ublk` for a discovered qublk export. Use XalContext::open for native namespaces. Construct XalExtentResolver
 from the context to keep the NONE index separate from the unindexed lease
 handle used by synchronous dw/dr. The context must outlive all users.
 

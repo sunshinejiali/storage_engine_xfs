@@ -56,8 +56,11 @@ Status scan_namespace(const fs::path &root, uint32_t unit, uint64_t bytes,
     std::error_code ec;
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         const auto path = it->path();
-        if (!fs::exists(path / "partition", ec))
+        if (!fs::exists(path / "partition", ec)) {
+            if (ec)
+                return Status::IoError;
             continue;
+        }
         uint64_t number, start, length;
         if (!read_number(path / "partition", number) ||
             !read_number(path / "start", start) || !read_number(path / "size", length))

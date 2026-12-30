@@ -59,7 +59,18 @@ XalContext::~XalContext() {
         ::close(dram_fd_);
 }
 
+Status XalContext::open_ublk(const UblkDevice &disk) {
+    if (!disk.ready())
+        return Status::Offline;
+    return open_homi_impl(disk.homi, disk.mountpoint, &disk);
+}
+
 Status XalContext::open_homi(const HomiOptions &h, const std::string &mount) {
+    return open_homi_impl(h, mount, nullptr);
+}
+
+Status XalContext::open_homi_impl(const HomiOptions &h, const std::string &mount,
+                                  const UblkDevice *expected) {
     if (!h.nsid || !h.homi_id ||
         !std::regex_match(h.bdf, std::regex("[[:xdigit:]]{4}:[[:xdigit:]]{2}:[01][[:xdigit:]][.][0-7]")))
         return Status::InvalidArg;
@@ -68,7 +79,7 @@ Status XalContext::open_homi(const HomiOptions &h, const std::string &mount) {
     opts.be = "upcie";
     opts.nsid = h.nsid;
     opts.homi_id = h.homi_id;
-    return initialize(h.bdf, mount, XAL_BACKEND_FIEMAP, opts);
+    return initialize(h.bdf, mount, XAL_BACKEND_FIEMAP, opts, expected);
 }
 
 Status XalContext::open(const std::string &uri, const std::string &mount,
@@ -86,11 +97,33 @@ Status XalContext::open(const std::string &uri, const std::string &mount,
 
 Status XalContext::open(const std::string &mount, enum xal_backend backend,
                         const char *xbe) {
-    return open(kDefaultNamespace, mount, backend, xbe);
+    if (backend != XAL_BACKEND_FIEMAP)
+        return Status::InvalidArg;
+    std::error_code ec;
+    auto path = fs::canonical(mount, ec);
+    if (ec)
+        return Status::IoError;
+    std::vector<UblkDevice> devices;
+    auto status = discover_ublks(devices);
+    if (status == Status::Ok) {
+        for (const auto &disk : devices)
+            if (disk.mountpoint == path)
+                return open_ublk(disk);
+    }
+    // Keep native NVMe usable without hard-coding a controller or NSID.
+    struct stat st{};
+    if (::stat(path.c_str(), &st))
+        return Status::IoError;
+    auto part = fs::canonical("/sys/dev/block/" + std::to_string(major(st.st_dev)) +
+                              ":" + std::to_string(minor(st.st_dev)), ec);
+    if (ec || !part.parent_path().filename().string().starts_with("nvme"))
+        return Status::NotFound;
+    return open("/dev/" + part.parent_path().filename().string(), mount, backend, xbe);
 }
 
 Status XalContext::initialize(const std::string &uri, const std::string &mount,
-                              enum xal_backend backend, xnvme_opts &opts) {
+                              enum xal_backend backend, xnvme_opts &opts,
+                              const UblkDevice *expected) {
     if (dev_ || mount.empty() || mount.size() > XAL_PATH_MAXLEN ||
         !fs::path(mount).is_absolute())
         return Status::InvalidArg;
@@ -128,6 +161,13 @@ Status XalContext::initialize(const std::string &uri, const std::string &mount,
                      name.c_str());
         return status;
     }
+    // Recheck the snapshot before accepting a mount that may have changed.
+    if (expected && (expected->device != "/dev/" + name ||
+                     name != "ublkb" + std::to_string(expected->id) ||
+                     layout.namespace_lbas != expected->layout.namespace_lbas ||
+                     layout.dram_partition != expected->layout.dram_partition ||
+                     layout.nand_partition != expected->layout.nand_partition))
+        return Status::VersionMismatch;
     const auto &selected = layout.nand_partition;
     if (selected.device_path != "/dev/" + part.filename().string()) {
         std::fprintf(stderr, "NAND XFS must be mounted from %s\n", selected.device_path.c_str());

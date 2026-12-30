@@ -1,6 +1,6 @@
 #pragma once
 #include "interfaces.hpp"
-#include "namespace_layout.hpp"
+#include "ublk_discovery.hpp"
 #ifdef KVSE_WITH_XAL
 #include <libxnvme.h>
 extern "C" {
@@ -9,15 +9,9 @@ extern "C" {
 #include <utility>
 
 namespace kvse {
-struct HomiOptions {
-    std::string bdf;
-    uint32_t nsid{};
-    uint32_t homi_id{};
-};
 
 class XalContext {
 public:
-    static constexpr const char *kDefaultNamespace = "/dev/nvme1n2";
     XalContext() = default;
     ~XalContext();
     XalContext(const XalContext &) = delete;
@@ -26,6 +20,7 @@ public:
                 enum xal_backend backend, const char *xnvme_backend = nullptr);
     Status open(const std::string &mountpoint, enum xal_backend backend,
                 const char *xnvme_backend = nullptr);
+    Status open_ublk(const UblkDevice &);
     Status open_homi(const HomiOptions &, const std::string &mountpoint);
     struct xnvme_dev *device() const { return dev_; }
     struct xal *handle() const { return xal_; }
@@ -38,8 +33,9 @@ public:
     const std::string &uri() const { return uri_; }
 
 private:
+    Status open_homi_impl(const HomiOptions &, const std::string &, const UblkDevice *);
     Status initialize(const std::string &, const std::string &, enum xal_backend,
-                      struct xnvme_opts &);
+                      struct xnvme_opts &, const UblkDevice *expected = nullptr);
     struct xnvme_dev *dev_{};
     struct xal *xal_{};
     struct xal *lease_{};

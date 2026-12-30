@@ -9,6 +9,7 @@ struct PartitionInfo {
     uint64_t start_lba{};
     uint64_t lba_count{};
     uint32_t lba_bytes{};
+    bool operator==(const PartitionInfo &) const = default;
 };
 
 // All offsets below are relative to the start of the penultimate partition.

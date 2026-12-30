@@ -15,26 +15,18 @@
 
 using namespace kvse;
 
-int main(int argc, char **argv) {
-    if (argc != 4 && argc != 7) {
-        std::cerr << "usage: " << argv[0]
-                  << " <namespace|BDF> <NAND-XFS-mount> <pool-dir> [--homi <nsid> <id>]\n";
-        return 2;
-    }
-    XalContext context;
-    if (!demo::open(context, argc, argv, 4))
-        return 1;
-    const std::filesystem::path root(argv[3]);
+static int run(XalContext &context, const std::string &pool_dir, DevId dev) {
+    const std::filesystem::path root(pool_dir);
     if (!root.is_absolute())
         return 2;
     std::filesystem::create_directories(root);
     struct stat dir{}, mount{};
-    if (::stat(root.c_str(), &dir) || ::stat(argv[2], &mount) || dir.st_dev != mount.st_dev)
+    if (::stat(root.c_str(), &dir) || ::stat(context.mountpoint().c_str(), &mount) || dir.st_dev != mount.st_dev)
         return 1;
     FileMetadataLog log((root / "layout-demo.log").string());
     L2PManager l2p(nullptr);
     StorageEngine engine(l2p, log);
-    if (log.open() != Status::Ok || engine.register_namespace(context, 0, 0, root) != Status::Ok)
+    if (log.open() != Status::Ok || engine.register_namespace(context, 0, dev, root) != Status::Ok)
         return 1;
     for (auto media : {TargetMedia::DramData, TargetMedia::Nand}) {
         const bool dram = media == TargetMedia::DramData;
@@ -57,4 +49,19 @@ int main(int argc, char **argv) {
             return 1;
     }
     std::cout << "[PASS] DRAM and NAND plans + rollback\n";
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--scan")
+        return demo::for_each_ublk(run);
+    if (argc != 4 && argc != 7) {
+        std::cerr << "usage: " << argv[0] << " --scan\n       " << argv[0]
+                  << " <namespace|BDF> <NAND-XFS-mount> <pool-dir> [--homi <nsid> <id>]\n";
+        return 2;
+    }
+    XalContext context;
+    if (!demo::open(context, argc, argv, 4))
+        return 1;
+    return run(context, argv[3], 0);
 }
