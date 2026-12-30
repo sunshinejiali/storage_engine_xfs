@@ -115,6 +115,10 @@ if(KVSE_BUILD_TESTS)
       LABELS "requires_hardware;requires_nvme_xfs"
     )
 
+    # Opt-in single-device test for the 24-byte dram_disk packet ABI.
+    add_executable(kvse_sdk_roundtrip tests/sdk_roundtrip.cpp)
+    target_link_libraries(kvse_sdk_roundtrip PRIVATE kv_storage_engine)
+
     # Four-interface integration test. A concrete firmware ICmdTransport is
     # supplied by the platform integration at link/runtime; absent backend => SKIP.
     add_executable(kvse_cw_cr_integration tests/mock_cw_cr_demo.cpp)
