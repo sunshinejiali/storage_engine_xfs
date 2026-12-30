@@ -2,6 +2,7 @@
 #include "kvstore/file_pool.hpp"
 #include "../temp_dir.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <random>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -24,7 +26,29 @@ static int file_test(const fs::path &root) {
     fs::create_directory(mount);
     std::ofstream(image).close();
     std::error_code ec;
-    fs::resize_file(image, fs::space(root).capacity + (1ULL << 30), ec);
+    // FIEMAP offsets are relative to the filesystem's block device. The
+    // capacity reported by statvfs can exclude metadata even on ext4.
+    constexpr uint64_t base = 1ULL << 20;
+    struct stat st{};
+    CHECK(::stat(mount.c_str(), &st) == 0);
+    const auto dev_id = std::to_string(major(st.st_dev)) + ":" +
+                        std::to_string(minor(st.st_dev));
+    std::ifstream size_file("/sys/dev/block/" + dev_id + "/size");
+    uint64_t sectors = 0;
+    uint64_t image_bytes = 0;
+    if (size_file >> sectors && sectors) {
+        // sysfs size is in 512-byte units, independent of the image LBA.
+        CHECK(sectors <= (INT64_MAX - base) / 512);
+        image_bytes = base + sectors * 512;
+    } else {
+        // Keep the previous estimate for environments without block sysfs.
+        const auto capacity = fs::space(root, ec).capacity;
+        CHECK(!ec && capacity <= INT64_MAX - (1ULL << 30));
+        image_bytes = capacity + (1ULL << 30);
+        std::cerr << "No sysfs size for " << dev_id << ", estimating image size\n";
+    }
+    std::cout << "dev=" << dev_id << " image_bytes=" << image_bytes << '\n';
+    fs::resize_file(image, image_bytes, ec);
     if (ec) {
         std::cout << "Sparse image unavailable: " << ec.message() << '\n';
         return 77;
@@ -35,9 +59,10 @@ static int file_test(const fs::path &root) {
         xnvme_dev_open(image.c_str(), &opts), xnvme_dev_close);
     CHECK(dev);
     const auto *geo = xnvme_dev_get_geo(dev.get());
-    CHECK(geo && geo->lba_nbytes && geo->tbytes > 1048576);
+    CHECK(geo && geo->lba_nbytes && geo->tbytes > base);
     const auto lba = geo->lba_nbytes;
-    PartitionInfo part{"image", 1, 1048576 / lba, (geo->tbytes - 1048576) / lba, lba};
+    CHECK(base % lba == 0);
+    PartitionInfo part{"image", 1, base / lba, (geo->tbytes - base) / lba, lba};
     XnvmeDeviceIo io(dev.get(), part.start_lba, part.lba_count);
 
     xal_opts config{};
