@@ -9,8 +9,9 @@ static_assert(std::endian::native == std::endian::little);
 static_assert(offsetof(DramPage, packets) == 64 && sizeof(DramPage) == 4096);
 
 SdkCmdTransport::SdkCmdTransport(DiskKey disk, const NamespaceLayout &layout,
-                                 std::shared_ptr<IDeviceIo> io, uint16_t tag)
-    : disk_(disk), layout_(layout), io_(std::move(io)), tag_(tag) {}
+                                 std::shared_ptr<IDeviceIo> io, uint16_t tag,
+                                 std::shared_ptr<IDeviceIo> dcma)
+    : disk_(disk), layout_(layout), io_(std::move(io)), dcma_(std::move(dcma)), tag_(tag) {}
 
 bool SdkCmdTransport::uncertain() const {
     std::lock_guard lock(mutex_);
@@ -50,7 +51,19 @@ Status SdkCmdTransport::submit(const DiskKey &key, uint16_t slot,
     if (sent_.page_use != dram_page_to_dev || sent_.pkt_sum != 1 || p.rsp_stu ||
         validate_page(sent_, layout_.dram.capacity_4k, layout_.nand.capacity_4k) != Status::Ok)
         return Status::InvalidArg;
-    // The packet is region-relative. Only the physical P6 log includes the prefix.
+    // Some controllers echo the original submission on CMD reads. The SDK
+    // updates cmd_page[slot] in DCMA. Never write that second view, and avoid
+    // accepting an old reply if the random initial 16-bit tag was reused.
+    use_dcma_ = false;
+    if (dcma_ && p.dram_lba >= NamespaceLayout::cmd_slots &&
+        layout_.dram_range(slot, 1, reply_) == Status::Ok) {
+        DramPage before{};
+        if (dcma_->read(reply_.start_lba, static_cast<uint32_t>(reply_.lba_count), &before)
+            == Status::Ok) {
+            if (before.pkt_id == tag_) ++tag_;
+            use_dcma_ = true;
+        }
+    }
     sent_.pkt_id = tag_++;
     sent_.page_crc = page_crc32(sent_);
     last_id_ = last_step_ = last_rsp_ = -1;
@@ -77,6 +90,19 @@ Status SdkCmdTransport::read_status(const DiskKey &key, uint16_t slot,
     auto rc = io_->read(page_.start_lba, static_cast<uint32_t>(page_.lba_count), &got);
     if (rc != Status::Ok)
         return rc;
+    // Only consult the protected view for an exact, unchanged request echo.
+    // A matching id, CRC, immutable packet and final status are still mandatory.
+    if (use_dcma_ && !std::memcmp(&got, &sent_, sizeof(got))) {
+        DramPage reply{};
+        if (dcma_->read(reply_.start_lba, static_cast<uint32_t>(reply_.lba_count), &reply)
+                == Status::Ok &&
+            reply.pkt_id == sent_.pkt_id && reply.page_crc == sent_.page_crc &&
+            reply.page_use == dram_page_cplt && reply.packets[0].rsp_stu != dram_rsp_unuse) {
+            got = reply;
+            std::fprintf(stderr, "[POLL] DCMA reply slot=%u lba=%llu\n", unsigned(slot),
+                         (unsigned long long)reply_.start_lba);
+        }
+    }
     const auto step = got.page_use;
     const auto rsp = got.packets[0].rsp_stu;
     if (got.pkt_id != last_id_ || step != last_step_ || rsp != last_rsp_) {

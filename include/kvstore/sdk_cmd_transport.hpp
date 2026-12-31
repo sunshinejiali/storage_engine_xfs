@@ -9,7 +9,8 @@ namespace kvse {
 class SdkCmdTransport final : private ICmdTransport {
 public:
     SdkCmdTransport(DiskKey disk, const NamespaceLayout &layout,
-                    std::shared_ptr<IDeviceIo> cmd_region, uint16_t first_tag);
+                    std::shared_ptr<IDeviceIo> cmd_region, uint16_t first_tag,
+                    std::shared_ptr<IDeviceIo> dcma = {});
     // serialize the whole submit/poll/release sequence, not individual I/O calls
     Status transfer(MoveDirection direction, NamespaceRange dram, NamespaceRange nand,
                     uint32_t timeout_ms = 5000);
@@ -22,6 +23,10 @@ private:
     const DiskKey disk_;
     const NamespaceLayout layout_;
     std::shared_ptr<IDeviceIo> io_;
+    // The engine reserves DATA[0,1024) for the firmware's DCMA command ring.
+    std::shared_ptr<IDeviceIo> dcma_;
+    NamespaceRange reply_{};
+    bool use_dcma_{};
     uint16_t tag_, slot_{};
     bool pending_{}, completed_{};
     NamespaceRange page_{};

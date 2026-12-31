@@ -25,7 +25,7 @@ FirmwareMover::FirmwareMover(DiskKey disk, const NamespaceLayout &layout,
                              std::shared_ptr<IDeviceIo> cmd, std::shared_ptr<IDeviceIo> dram,
                              std::shared_ptr<IDeviceIo> nand)
     : disk_(disk), layout_(layout),
-      transport_(disk, layout, std::move(cmd), static_cast<uint16_t>(std::random_device{}())),
+      transport_(disk, layout, std::move(cmd), static_cast<uint16_t>(std::random_device{}()), dram),
       dram_io_(std::move(dram)), nand_io_(std::move(nand)) {}
 
 Status FirmwareMover::start(IFilePool &dram, XfsFilePool &nand, IExtentResolver &resolver) {

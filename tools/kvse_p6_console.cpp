@@ -93,10 +93,7 @@ bool file_matches(const std::string &path, const Page &expected) {
 
 int run(const UblkDevice &d) {
     const auto &p = d.layout.nand_partition;
-    if (!d.ready() || !sdk_test_target(d.homi.bdf, false) || d.homi.nsid != 1 || d.homi.homi_id != 1 ||
-        d.mountpoint != "/mnt/nvme-ublk-p6" || p.device_path != "/dev/ublkb2p6" ||
-        p.start_lba != 60979200 || p.lba_count != 1012760576 || p.lba_bytes != 512 ||
-        !d.layout.valid_nand_region() || d.layout.dram.base_lba != 54827008)
+    if (!sdk_test_target(d))
         return 1;
     XalContext ctx;
     if (ctx.open_ublk(d) != Status::Ok) return 1;

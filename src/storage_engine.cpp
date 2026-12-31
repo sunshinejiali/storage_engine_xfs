@@ -26,7 +26,8 @@ std::vector<StarExtentV2> gpu_plan(const SegmentList &segments) {
 #ifdef KVSE_WITH_XAL
 Status StorageEngine::register_namespace(const XalContext &context, NodeId node, DevId dev,
                                          const std::string &dir) {
-    if (!context.device() || !context.dram_pool() || !std::filesystem::path(dir).is_absolute())
+    if (!context.device() || !context.dram_pool() || !std::filesystem::path(dir).is_absolute() ||
+        !context.layout().valid_dram_region() || !context.layout().valid_nand_region())
         return Status::InvalidArg;
     struct stat mount{}, pool{};
     if (::stat(context.mountpoint().c_str(), &mount) || ::stat(dir.c_str(), &pool) ||

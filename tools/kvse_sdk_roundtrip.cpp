@@ -39,17 +39,69 @@ bool read_xfs(const std::string &path, const std::array<uint8_t, N> &expected) {
 template<bool Sequence>
 int roundtrip(XalContext &, StorageEngine &, const DiskKey &, const std::string &);
 
+// Verify the two independent data paths before posting anything to firmware.
+// The P6 scratch file belongs to a separate pool and never backs the CW/CR object.
+int direct_io(const XalContext &ctx, const std::string &dir) {
+    constexpr size_t bytes = 2 * kIoAlign;
+    std::array<uint8_t, bytes> payload{}, got{};
+    if (::getrandom(payload.data(), bytes, 0) != ssize_t(bytes))
+        return fail("direct pattern", Status::IoError);
+    payload[0] = 0x35;
+    payload[kIoAlign] = 0xca;
+
+    XfsFilePool pool({dir + "/direct", bytes});
+    std::string path;
+    ChunkId file{};
+    auto rc = pool.initialize();
+    if (rc == Status::Ok)
+        rc = pool.acquire(bytes, file, path);
+    if (rc != Status::Ok)
+        return fail("allocate private NAND file", rc);
+    const auto &region = ctx.layout().nand;
+    XalExtentResolver resolver(ctx);
+    XnvmeDeviceIo io(ctx.device(), region.base_lba,
+                     region.capacity_4k * (kIoAlign / ctx.partition().lba_bytes));
+    rc = dw(resolver, io, path, 0, payload.data(), bytes);
+    if (rc == Status::Ok)
+        rc = dr(resolver, io, path, 0, got.data(), bytes);
+    if (rc != Status::Ok)
+        return fail("direct NAND dw/dr", rc);
+    if (got != payload || !read_xfs(path, payload))
+        return fail("NAND vs XFS", Status::Corruption);
+    std::cout << "[PASS] NAND dw/dr + XFS O_DIRECT bytes=" << bytes << std::endl;
+
+    // Reserve through DATA[1032] before starting the CMD session. Leave a
+    // different pattern in the eventual CR destination to expose stale data.
+    constexpr uint64_t dest = NamespaceLayout::cmd_slots + 1 + 6;
+    ChunkId reservation{};
+    auto &dram = *ctx.dram_pool();
+    std::string unused;
+    rc = dram.acquire(dest * kIoAlign + bytes, reservation, unused);
+    if (rc != Status::Ok)
+        return fail("direct DRAM reservation", rc);
+    if (reservation != 1) {
+        (void)dram.release(reservation);
+        return fail("DRAM already in use", Status::Busy);
+    }
+    for (auto &b : payload) b ^= 0xff;
+    got.fill(0);
+    rc = dw(ctx, dest, payload.data(), bytes);
+    if (rc == Status::Ok)
+        rc = dr(ctx, dest, got.data(), bytes);
+    if (rc != Status::Ok)
+        return fail("direct DRAM dw/dr", rc);
+    if (got != payload)
+        return fail("direct DRAM comparison", Status::Corruption);
+    rc = dram.release(reservation);
+    if (rc != Status::Ok)
+        return fail("release direct DRAM reservation", rc);
+    std::cout << "[PASS] DRAM dw/dr bytes=" << bytes << " DATA=" << dest << std::endl;
+    return 0;
+}
+
 int run(const UblkDevice &disk, uint64_t start, uint64_t size, std::string_view mode) {
-    if (!sdk_test_target(disk.homi.bdf, mode != "--check"))
-        return 1;
-    if (!disk.ready() || disk.homi.nsid != 1 ||
-        disk.homi.homi_id != 1 || disk.mountpoint != "/mnt/nvme-ublk-p6" ||
-        disk.layout.dram_partition.device_path != "/dev/ublkb2p5" ||
-        disk.layout.nand_partition.device_path != "/dev/ublkb2p6" ||
-        disk.layout.cmd.base_lba != 54818816 || disk.layout.dram.base_lba != 54827008 ||
-        disk.layout.nand_partition.lba_bytes != 512 ||
-        disk.layout.nand_partition.start_lba != start ||
-        disk.layout.nand_partition.lba_count != size || !disk.layout.valid_nand_region()) {
+    if (!sdk_test_target(disk) || disk.layout.nand_partition.start_lba != start ||
+        disk.layout.nand_partition.lba_count != size) {
         std::cerr << "[STOP] ublk2 / BDF / P5 / P6 geometry mismatch " << disk.issue << '\n';
         return 1;
     }
@@ -66,6 +118,8 @@ int run(const UblkDevice &disk, uint64_t start, uint64_t size, std::string_view 
     if (!::mkdtemp(dir.data()))
         return fail("mkdtemp", Status::IoError);
     std::cout << "Keep engine pool " << dir << std::endl;
+    if (mode == "--sequence" && direct_io(ctx, dir))
+        return 1;
     FileMetadataLog log(dir + "/objects.log");
     L2PManager l2p;
     StorageEngine engine(l2p, log);
@@ -218,6 +272,9 @@ int roundtrip(XalContext &ctx, StorageEngine &engine, const DiskKey &key, const 
         if (rc != Status::Ok)
             return fail("release gap", rc);
     }
+    if constexpr (Sequence)
+        std::cout << "[PASS] DRAM -> NAND -> DRAM, L2P epochs " << *done.committed_epoch
+                  << " -> " << nand.epoch << " -> " << loaded.epoch << std::endl;
     std::cout << "[PASS] CR + DR epoch=" << loaded.epoch << '\n'
               << "[PASS] dw/dr/cw/cr + XFS O_DIRECT bytes=" << bytes << "\n";
     return 0;

@@ -26,6 +26,8 @@ struct NamespaceLayout {
     // Firmware maps NAND block 0 to byte 0x400000 of the last partition.
     // Keep the full partition for XFS/FIEMAP and the usable region for CMD.
     static constexpr uint64_t nand_reserved_4k = 4 * blocks_per_mib;
+    // DRAM_DISK is a raw region, even if its old filesystem signature remains.
+    bool valid_dram_region() const;
     bool valid_nand_region() const;
 
     PartitionInfo dram_partition, nand_partition;

@@ -36,6 +36,17 @@ Status locate(const RegionConfig &region, uint32_t unit, uint64_t offset,
 }
 } // namespace
 
+bool NamespaceLayout::valid_dram_region() const {
+    const auto &p = dram_partition;
+    if ((p.lba_bytes != 512 && p.lba_bytes != 4096) || p.start_lba > namespace_lbas ||
+        p.lba_count > namespace_lbas - p.start_lba)
+        return false;
+    const auto scale = kIoAlign / p.lba_bytes;
+    return p.start_lba % scale == 0 && p.lba_count == disk_blocks * scale &&
+           cmd.base_lba == p.start_lba + cmd_offset * scale && cmd.capacity_4k == cmd_slots &&
+           dram.base_lba == p.start_lba + data_offset * scale && dram.capacity_4k == data_blocks;
+}
+
 bool NamespaceLayout::valid_nand_region() const {
     const auto expected = nand_region(nand_partition);
     return nand_partition.lba_bytes == dram_partition.lba_bytes && expected.capacity_4k &&
