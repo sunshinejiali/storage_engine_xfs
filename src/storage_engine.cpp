@@ -1,10 +1,12 @@
 #include "kvstore/storage_engine.hpp"
 #include "kvstore/namespace_layout.hpp"
+#include "firmware_mover.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <limits>
 #ifdef KVSE_WITH_XAL
+#include "kvstore/xnvme_device.hpp"
 #include <filesystem>
 #include <sys/stat.h>
 #endif
@@ -67,6 +69,13 @@ Status StorageEngine::register_namespace(const XalContext &context, NodeId node,
         return status;
     runtime.nand_pool = std::move(nand);
     runtime.xal = std::make_shared<XalExtentResolver>(context);
+    const auto &layout = context.layout();
+    auto device = [&](const RegionConfig &region) {
+        return std::make_shared<XnvmeDeviceIo>(context.device(), region.base_lba,
+            region.capacity_4k * (kIoAlign / layout.dram_partition.lba_bytes));
+    };
+    runtime.mover = std::make_shared<FirmwareMover>(runtime.config.key, layout,
+        device(layout.cmd), device(layout.dram), device(layout.nand));
     return register_disk(std::move(runtime));
 }
 #endif
@@ -232,6 +241,10 @@ Status StorageEngine::release_chunks(DiskRuntime &d, TargetMedia m,
     return result;
 }
 BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
+    std::lock_guard lk(mu_);
+    return begin_locked(req, nullptr);
+}
+BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const DiskKey *only) {
     BeginAssemblyResp resp;
     if (!req.object_id || !req.object_size_bytes ||
         !aligned(req.object_size_bytes) ||
@@ -240,7 +253,6 @@ BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
         resp.status = Status::InvalidArg;
         return resp;
     }
-    std::lock_guard lk(mu_);
     if (req.request_id) {
         auto di = begin_dedup_.find(req.request_id);
         if (di != begin_dedup_.end()) {
@@ -285,7 +297,8 @@ BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
     bool eligible_pool_seen = false;
     Status last_allocation_error = Status::OutOfSpace;
     for (auto &[key, d] : disks_) {
-        if (!d.config.online)
+        if (!d.config.online || (only && key != *only) ||
+            (d.mover && d.mover->uncertain()))
             continue;
         online_disk_seen = true;
         auto pool = req.target_media == TargetMedia::DramData ? d.dram_pool
@@ -337,14 +350,21 @@ BeginAssemblyResp StorageEngine::begin_assembly(const BeginAssemblyReq &req) {
 }
 ObjectWriteDoneResp
 StorageEngine::object_write_done(const ObjectWriteDoneReq &req) {
-    ObjectWriteDoneResp out;
     std::lock_guard lk(mu_);
+    return finish_locked(req);
+}
+ObjectWriteDoneResp StorageEngine::finish_locked(const ObjectWriteDoneReq &req) {
+    ObjectWriteDoneResp out;
     auto it = reservations_.find(req.assembly_id);
     if (it == reservations_.end()) {
         out.status = Status::NotFound;
         return out;
     }
     auto &r = it->second;
+    if (r.quarantined) {
+        out.status = Status::Busy;
+        return out;
+    }
     if ((req.result != WriteResult::Success &&
          req.result != WriteResult::Failed) ||
         (req.failure_reason != WriteError::None &&
@@ -664,5 +684,84 @@ Status StorageEngine::select_offload_victims(const DiskKey &d, uint64_t bytes,
     out.clear();
     return Status::Ok;
 }
-Status StorageEngine::begin_offload(ObjectId, MapEpoch) { return Status::Busy; }
+Status StorageEngine::start_cmd_session(const DiskKey &disk) {
+    std::lock_guard lk(mu_);
+    auto it = disks_.find(disk);
+    if (it == disks_.end() || !it->second.config.online)
+        return Status::Offline;
+    auto &rt = it->second;
+    auto *pool = dynamic_cast<XfsFilePool *>(rt.nand_pool.get());
+    if (!pool || !rt.dram_pool || !rt.mover)
+        return Status::Offline;
+    return rt.mover->start(*rt.dram_pool, *pool, *rt.xal);
+}
+
+Status StorageEngine::begin_offload(ObjectId id, MapEpoch expected) {
+    return move_object(id, expected, MoveDirection::Offload);
+}
+
+Status StorageEngine::begin_load(ObjectId id, MapEpoch expected) {
+    return move_object(id, expected, MoveDirection::Load);
+}
+
+Status StorageEngine::move_object(ObjectId id, MapEpoch expected, MoveDirection dir) {
+    // Serialize the snapshot, allocation and publish with other engine writers.
+    // Do not expose a destination assembly or allow placement on another disk.
+    std::lock_guard lk(mu_);
+    L2PEntry old{};
+    auto rc = l2p_.lookup(id, old);
+    if (rc != Status::Ok)
+        return rc;
+    if (old.epoch != expected)
+        return Status::VersionMismatch;
+    if (validate_l2p_entry(old) != Status::Ok)
+        return Status::Corruption;
+    const bool offload = dir == MoveDirection::Offload;
+    if (old.dram.has_value() != offload)
+        return Status::InvalidArg;
+    const auto &src = offload ? *old.dram : *old.nand;
+    const auto &disk = src.front().extent.disk;
+    auto it = disks_.find(disk);
+    if (it == disks_.end() || !it->second.config.online)
+        return Status::Offline;
+    auto &rt = it->second;
+    auto *pool = dynamic_cast<XfsFilePool *>(rt.nand_pool.get());
+    if (!pool || !rt.mover || !rt.mover->ready())
+        return Status::Offline;
+    const auto target = offload ? TargetMedia::Nand : TargetMedia::DramData;
+    auto plan = begin_locked({id, old.stored_bytes, target, 0}, &disk);
+    if (plan.status != Status::Ok)
+        return plan.status;
+    auto &r = reservations_.at(plan.assembly_id);
+    rc = rt.mover->copy(dir, offload ? src : r.segments, offload ? r.segments : src,
+                        *pool, *rt.xal);
+    if (rc != Status::Ok) {
+        if (rt.mover->uncertain()) {
+            // Firmware might still DMA into the destination. Never return it
+            // to a free list or let a late write_done publish this reservation.
+            r.quarantined = true;
+            return rc;
+        }
+        auto abort = finish_locked({r.id, WriteResult::Failed, WriteError::DeviceError});
+        return abort.status == Status::Ok ? rc : abort.status;
+    }
+    auto commit = finish_locked({r.id, WriteResult::Success, WriteError::None});
+    if (commit.status != Status::Ok) {
+        if (!r.commit_durable)
+            r.quarantined = true;
+        return commit.status;
+    }
+    // Retire, never free: old GPU readers may still hold the previous epoch.
+    auto previous = offload ? rt.dram_pool : rt.nand_pool;
+    ChunkId last{};
+    for (const auto &s : src) {
+        if (last == s.extent.chunk)
+            continue;
+        last = s.extent.chunk;
+        auto st = previous->mark_retired(last);
+        if (st != Status::Ok)
+            return st;
+    }
+    return Status::Ok;
+}
 } // namespace kvse

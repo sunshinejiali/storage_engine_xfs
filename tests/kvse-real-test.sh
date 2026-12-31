@@ -7,13 +7,13 @@ usage() {
 bash tests/kvse-real-test.sh check
 bash tests/kvse-real-test.sh software
 bash tests/kvse-real-test.sh nand
-bash tests/kvse-real-test.sh roundtrip SLOT OFFSET_4K BLOCKS_4K --dram-rw
+bash tests/kvse-real-test.sh roundtrip P6_START_512 P6_SIZE_512 --fresh-exclusive
 
 check        Read-only inventory and readiness of every /dev/ublkbN.
 software     Rebuild and run host/image tests, including multi-device discovery.
 nand         Create new XFS files on EACH ready disk. Run plans and NAND dw/dr.
-roundtrip    Overwrite the same DRAM DATA range on EACH ready disk, even if
-             missing firmware transport causes cw/cr to be skipped (exit 77).
+roundtrip    Use the built-in engine path on ublkb2. Dedicated pool, CMD
+             slots 0..2 and DATA blocks 1024..1026. See sdk_roundtrip.md.
 Only use reserved DATA ranges and CMD slots. Check firmware mapping first.
 HELP
 }
@@ -22,6 +22,10 @@ case "$mode" in
   -h|--help|help) usage; exit 0 ;;
   check|software|nand) (( $# <= 1 )) || { usage; exit 2; } ;;
   roundtrip)
+    if [[ $# == 4 && ${4:-} == --fresh-exclusive ]]; then
+      exec bash "$(dirname "${BASH_SOURCE[0]}")/kvse-sdk-test.sh" "$@"
+    fi
+    # Old --dram-rw form is for separately supplied external adapters only.
     [[ $# == 5 && ${5:-} == --dram-rw ]] || { usage; exit 2; }
     for n in "$2" "$3" "$4"; do
       [[ $n =~ ^(0|[1-9][0-9]{0,9})$ ]] || fail "Use decimal values without leading zeros"
@@ -36,11 +40,7 @@ B=${KVSE_BUILD_DIR:-"$PWD/build"}
 [[ -f $B/CMakeCache.txt ]] || fail "Missing $B/CMakeCache.txt"
 if [[ $mode == check ]]; then
   grep '^KVSE_CMD_TRANSPORT_' "$B/CMakeCache.txt" || true
-  sym=kvse_create_cmd_transport_for_layout
-  bin="$B/kvse_cw_cr_integration"
-  if [[ -x $bin ]] && ! nm --defined-only "$bin" | awk -v s="$sym" '$NF==s {ok=1} END {exit !ok}'; then
-    echo "[WARN] No built-in CMD factory detected. Check shared providers. Exit 77 means SKIP."
-  fi
+  echo "[CHECK] Use tests/kvse-sdk-test.sh for the built-in ublk2 transport."
   exec "$B/kvse_layout" --check
 fi
 A=$(sed -n 's/^KVSE_AISIO_ROOT:PATH=//p' "$B/CMakeCache.txt")
@@ -72,6 +72,8 @@ if [[ $mode == nand ]]; then
   kvse_device kvse_xal_chunk_demo --rw || rc=$?
   exit "$rc"
 fi
+grep -Eq '^KVSE_CMD_TRANSPORT_(SOURCE|LIBRARIES):[^=]+=.+$' "$B/CMakeCache.txt" ||
+  fail "Use roundtrip 60979200 1012760576 --fresh-exclusive for the built-in P6 engine"
 echo "ALL ready disks: overwrite DATA at 4K offset $3, blocks $4, CMD slot $2"
 rc=0
 kvse_device kvse_cw_cr_integration "$2" "$3" "$4" --dram-rw || rc=$?

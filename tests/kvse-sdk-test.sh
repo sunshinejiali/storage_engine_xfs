@@ -10,7 +10,7 @@ case "$mode" in
   probe|roundtrip)
     if [[ $# != 4 || ${4:-} != --fresh-exclusive ||
           ! $2 =~ ^[0-9]+$ || ! $3 =~ ^[0-9]+$ ]]; then
-      echo "usage: bash tests/kvse-sdk-test.sh $mode DPU_START_512 DPU_SIZE_512 --fresh-exclusive" >&2
+      echo "usage: bash tests/kvse-sdk-test.sh $mode P6_START_512 P6_SIZE_512 --fresh-exclusive" >&2
       exit 2
     fi ;;
   *) echo 'expected check, probe or roundtrip' >&2; exit 2 ;;
@@ -31,5 +31,5 @@ if [[ $mode == check ]]; then
   exit 0
 fi
 sudo env LD_LIBRARY_PATH="$lib" "$B/kvse_sdk_roundtrip" --check "$2" "$3"
-echo "Overwriting /dev/ublkb2p5 CMD slots 0..2 and DATA block 1024; private P6 XFS file."
+echo "Exclusive /dev/ublkb2p5 CMD 0..2, DATA 1024..1026, private P6 XFS pool. No P6 bias."
 exec sudo env LD_LIBRARY_PATH="$lib" "$B/kvse_sdk_roundtrip" "--$mode" "$2" "$3" "$4"

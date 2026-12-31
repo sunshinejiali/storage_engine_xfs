@@ -157,6 +157,17 @@ Status XfsFilePool::acquire(uint64_t min_bytes, ChunkId &id,
     id = candidate;
     return Status::Ok;
 }
+Status XfsFilePool::describe(ChunkId id, bool write, std::string &path, uint64_t &bytes) {
+    std::lock_guard lk(mu_);
+    auto it = chunks_.find(id);
+    if (it == chunks_.end())
+        return Status::NotFound;
+    if (it->second.state != (write ? State::Reserved : State::Committed))
+        return Status::VersionMismatch;
+    path = it->second.path;
+    bytes = it->second.bytes;
+    return Status::Ok;
+}
 Status XfsFilePool::release(ChunkId id) {
     std::lock_guard lk(mu_);
     auto it = chunks_.find(id);

@@ -68,11 +68,21 @@ Use `XalContext::open_ublk` for a discovered qublk export. Use XalContext::open 
 from the context to keep the NONE index separate from the unindexed lease
 handle used by synchronous dw/dr. The context must outlive all users.
 
-## Current implementation status
+## Firmware object movement
 
-Implemented: file pool preallocation, XAL lookup/sequence-lock validation, extent-to-LBA conversion, all-or-nothing multi-extent reservation, begin/write-done object transaction, L2P epoch publication interface, append-only checksummed metadata records, CMD ABI layout and packet range checks.
+With XAL enabled, register each namespace and call `start_cmd_session(disk_key)`
+once before allocating DRAM on an exclusively owned, fresh firmware queue.
+This writes a private XFS marker and issues a real CR. After a successful probe,
+`begin_offload(object_id, epoch)` and `begin_load(object_id, epoch)` perform
+synchronous CW and CR through the built-in CMD transport. Read the new epoch
+from `read_lookup` after each successful move. The NAND base is exactly the
+start of the XFS partition. Only the firmware copies the object between media.
+See [hardware prerequisites, limits and commands](tests/sdk_roundtrip.md).
 
-Integration work still required before production: persistent chunk inventory policy; production GPU mirror publisher; CMD slot allocator/transport and packet completion state machine; offload planner and GC gated by GPU safe_epoch; request deduplication persistence; and hardware validation of the XAL/firmware path. Do not enable data-path writes until these are completed.
+The engine serializes moves, compares both regions before committing and
+retains retired chunks pending GPU drain. Hardware qualification, queue
+wraparound in the supplied SDK, safe-epoch reclamation, volatile DRAM recovery
+and a production GPU publisher remain outstanding.
 
 ## API use
 

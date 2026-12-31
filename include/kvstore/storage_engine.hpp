@@ -6,6 +6,7 @@
 #include <mutex>
 #include <unordered_map>
 namespace kvse {
+class FirmwareMover;
 class StorageEngine {
 public:
     struct DiskRuntime {
@@ -16,6 +17,7 @@ public:
 
         // Only NAND files are resolved through XAL.
         std::shared_ptr<IExtentResolver> xal;
+        std::shared_ptr<FirmwareMover> mover{};
     };
     StorageEngine(L2PManager &l2p, IMetadataLog &log) : l2p_(l2p), log_(log) {}
     Status register_disk(DiskRuntime runtime);
@@ -34,7 +36,13 @@ public:
                               CmdRegionRange &out) const;
     Status select_offload_victims(const DiskKey &, uint64_t bytes,
                                   std::vector<ObjectId> &out) const;
+    // Call once after register_namespace(), before DRAM allocation. Requires
+    // exclusive hardware ownership and a fresh firmware queue (head == 0).
+    // Posts one real CR probe and enables moves only on a full marker match.
+    Status start_cmd_session(const DiskKey &disk);
+    // Synchronous moves of a committed object. Each publishes a new epoch.
     Status begin_offload(ObjectId id, MapEpoch expected);
+    Status begin_load(ObjectId id, MapEpoch expected);
     // Replay durable COMMIT records after disks and their pools are registered.
     Status recover();
     Status retry_gpu_publish(ObjectId id);
@@ -48,6 +56,7 @@ private:
         SegmentList segments;
         std::vector<ChunkId> chunks;
         bool completed{};
+        bool quarantined{};
         bool commit_durable{};
         bool cpu_installed{};
         MapEpoch committed_epoch{};
@@ -57,6 +66,9 @@ private:
         ChunkId chunk;
         MapEpoch after_epoch;
     };
+    BeginAssemblyResp begin_locked(const BeginAssemblyReq &, const DiskKey *only);
+    ObjectWriteDoneResp finish_locked(const ObjectWriteDoneReq &);
+    Status move_object(ObjectId, MapEpoch, MoveDirection);
     Status build_segments(DiskRuntime &, TargetMedia, uint64_t, SegmentList &,
                           std::vector<ChunkId> &, std::vector<StarExtentV2> &);
     Status release_chunks(DiskRuntime &, TargetMedia,

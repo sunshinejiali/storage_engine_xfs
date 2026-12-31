@@ -1,87 +1,81 @@
-# 单盘 4 KiB 固件联调
+# UBLK 双分区对象迁移
 
-针对随附的 dram_disk 源码和主机 keyvalue-MS-7C75。只接受 /dev/ublkb2、
-BDF 0000:03:00.0、NSID 1、HOMI_ID 1、P5 原始区和 P6 XFS /mnt/nvme-ublk-p6。
-保留原 kvse_cw_cr_integration 供其他平台使用。新目标不参加自动写盘测试。
+## 运行前提
 
-## 1. 主机编译和只读检查
+当前联调入口只选 /dev/ublkb2，BDF 0000:03:00.0，NSID 1，HOMI_ID 1。
+P5 是裸 DRAM，P6 以可写 XFS 挂在 /mnt/nvme-ublk-p6。保留原来的
+xnvme-qublk 进程和挂载，不要切换 NVMe 驱动。库按注册的 NamespaceLayout
+执行，不依赖上述设备名。每块盘独立打开 XalContext 和管理队列。
 
-在打过补丁的仓库根目录运行。默认用仓库上一级的 xal 和 xnvme 构建树。
+P6 的起点是 60979200，大小为 1012760576，均以 512 字节扇区计。
+P6 物理块 0 的命令偏移就是 0。P5 大小只参与分区布局校验，不参与 P6 地址计算。
+例如 (60979304 - 60979200) / 8 = 13，盘侧访问 P6 的字节偏移应为 0xd000。
+实际联调取决于当前新文件的 extent，不能把 13 或 0 当成固定裸写位置。
+确认 DPU 的 raw ioctl 打开 P6，使用 nand_lba_ofst × 4096。
+如果运行的应用仍在 P6 内额外加 3072 MiB，需先由固件侧修正。
+本程序没有兼容偏移猜测，也不会修改盘侧 SDK。
+
+## 上机命令
+
+在仓库根目录执行。脚本使用 build-sdk-single 目录，不会格式化或挂载设备。
 
 ```bash
 export AISIO_ROOT=/home/keyvalue/wanglei/code/storage/aisio
 bash tests/kvse-sdk-test.sh check
 ```
 
-只读指不向目标盘提交测试写入。确认 xnvme-qublk 的 --dev-id 2、BDF、NSID、
-HOMI 以及挂载点。不要把 ublk 节点当作原生 NVMe 交给 edgeblaze_libvirt_serv。
-不要解绑正在为已挂载 XFS 服务的控制器。远端九分区设备不适用本测试。
-
-## 2. 在该盘的 DPU Linux shell 读取参数
-
-请通过平台已支持的管理通道进入这块盘。主机的 /sys、另一台 Ubuntu 主机、
-dram_disk 命令提示符都不能替代盘内 Linux shell。先确认与主机是同一命名空间、
-相同绝对地址坐标。以下只读取信息。
-
-```sh
-cat /proc/partitions
-last=0
-for p in /sys/class/block/nvme0n1p*; do
-    [ -r "$p/partition" ] || continue
-    n=$(cat "$p/partition")
-    echo "$p start=$(cat "$p/start") size=$(cat "$p/size")"
-    if [ "$n" -gt "$last" ]; then last=$n; fi
-done
-if [ "$last" -gt 0 ]; then
-    p=/sys/class/block/nvme0n1p$last
-    echo "DPU_PAIR $(cat "$p/start") $(cat "$p/size")"
-fi
-ps | grep '[d]ram_disk'
-```
-
-确认运行版本与提供的 SDK 一致，sgl_run 和 cmd_proc 已启动，无其他用户或在途命令。
-需要独占、刚初始化且 head 为 0 的 CMD 队列。预留 CMD 槽 0、1、2、DATA 块 1024
-和对应 DCMA 区域，确认测试盘 DRAM 区可覆盖。不要和业务共享这块盘做本测试。
-若无法确认盘内服务、映射或独占条件，停在第 1 步。没有 DPU_PAIR 时不要猜值。
-
-## 3. 在原主机运行一次
-
-在仓库根目录粘贴 DPU_PAIR 后的两个数字，单位为 sysfs 的 512 字节扇区。
-roundtrip 已包含探测，不需要先跑 probe。
+check 只核对主机环境。确保 COM5 上 dram_disk 已运行，sgl_run 和 cmd_proc
+已启动，CMD 队列刚初始化且 head 为 0，无其他写入者、在途命令或在用 DRAM。
+预留 CMD 槽 0、1、2，DATA 第 1024、1025、1026 块和独立 P6 测试文件。
+不要在共享业务盘上运行。满足条件后执行一次以下命令。
 
 ```bash
-read -r -p 'DPU start size: ' DPU_START DPU_SIZE
-bash tests/kvse-sdk-test.sh roundtrip "$DPU_START" "$DPU_SIZE" --fresh-exclusive
+bash tests/kvse-sdk-test.sh roundtrip 60979200 1012760576 --fresh-exclusive
 echo "exit_code=$?"
 ```
 
-如需只排查 CR，可将 roundtrip 改成 probe。probe 也会写新测试文件、DRAM 和
-CMD 槽 0，成功后不能直接接着运行 roundtrip。每次运行都需要新的空队列。
+roundtrip 包含首次 CR 检查。单独用 probe 会消耗槽 0，不能接着运行 roundtrip。
+工具也可在 KVSE_BUILD_TESTS=OFF、KVSE_WITH_XAL=ON 下编译。直接运行时使用
+`kvse_sdk_roundtrip --roundtrip 60979200 1012760576 --fresh-exclusive`，
+并像脚本一样设置运行库路径和设备访问权限。
 
-- drv_ssdmsg.cpp 选择盘内编号最大的分区。dram_disk.cpp 的 raw ioctl 在该分区内
-  额外加 3072 MiB。按 XAL 文件的绝对地址减去盘内分区起点和 3072 MiB，
-  再除以 4096 得到命令里的 NAND 块偏移。若盘内最后分区与 P6 同起点，
-  P6 前 3 GiB 不可达。若最后分区等于 P5 且只有 3 GiB，也不可用。
-  程序会拒绝窗口外的 extent。不要手动改偏移绕过检查。
-- 先用 O_DIRECT 向新建的私有文件写入随机标记，持有 XAL 租约并核对实际 extent。
-  清零 DRAM 后通过槽 0 发 CR。只有回包和 DRAM 标记都正确才继续。
-  DW/DR 校验另一组随机数据，槽 1 发 CW，独立读 NAND 检查，清零并确认后
-  槽 2 发 CR，再 DR 校验。释放租约后通过 XFS O_DIRECT 复读文件。
-- POST 只表示准备下发。成功要求退出码 0 且输出
-  `[PASS] dw/dr/cw/cr + XFS O_DIRECT bytes=4096`。没有测试断电持久性。
-- 固件将包复制到内部队列 head，当前源码不足以证明主机能从对应 CMD LBA
-  回读该副本。本程序把这一点作为待测条件。没有回包、CRC 或 ID 不匹配会超时。
-  step=3 且 rsp=0 仍须等待。rsp=6 表示盘侧 I/O 错误。任何失败均保留文件，
-  在确认 DPU 无在途 DMA 前不得删除文件、复用槽或 DATA、重试或切换驱动。
-  对照主机 POST/POLL 和 DPU 的 cmd submit list、dev_name、nofst、ret、rsp_stu。
-  若 DPU 已完成而主机只读到提交页，需确认平台提供的完成队列或映射接口。
+## 应用接入
 
-## SDK 限制
+1. 用 discover_ublks 和 XalContext::open_ublk 打开目标盘。创建独占的 XFS
+   池目录并打开 FileMetadataLog。调用 StorageEngine::register_namespace。
+   上下文、日志和 L2P 的生命周期必须覆盖整个引擎，不要并发绕过引擎使用同一设备。
+2. 在第一次分配 DRAM 前，针对该盘调用一次
+   `engine.start_cmd_session({node, disk.id, disk.homi.nsid})`。该操作有真实 I/O。
+   传入 SDK 中 CMD 环和 DATA 的 DCMA 地址可能重叠，故保留 DATA 前 1024 块，
+   另用第 1024 块做 CR 探测。DRAM 的相对地址基准保持不变。
+   主机只给独占 XFS 文件写一个随机标记。引擎清零探测块并通过固件 CR
+   读回标记，完整比对 4096 字节。失败时禁止 CW。仅打开设备不会做这一步。
+3. 用 begin_assembly 申请 DRAM 对象，根据返回的绝对 LBA 写入，成功后调用
+   object_write_done。等全部写入完成才可提交。示例用库的 dw/dr 先做真盘校验。
+4. 调用 `engine.begin_offload(id, expected_epoch)`。读回成功后，重新
+   read_lookup 获取 NAND 映射和新 epoch。调用 `engine.begin_load(id, nand_epoch)`
+   回载到新分配的 DRAM，再次 read_lookup。两个接口都是同步的。旧 epoch 返回
+   VersionMismatch。完整调用示例见 tools/kvse_sdk_roundtrip.cpp。
+5. 引擎在同盘分配目标，逐文件持有 XAL 租约，核对实际物理 extent，
+   根据 DRAM 和 NAND 分段边界拆包。每次传输只发一个包。主机通过 xNVMe
+   写 CMD 页并轮询回包，盘内负责搬运。引擎独立读回两端核对内容，
+   再提交元数据、切换 CPU L2P、发布 GPU 映射并退役旧位置。
+   主机不通过向目标数据区补写来掩盖搬运失败。校验增加读流量，当前实现面向正确性。
+   失败且完成状态不明时保留目标，不允许复用。GPU 发布失败按已有 retry_gpu_publish
+   机制处理。未实现自动淘汰、旧 GPU 读者排空或跨重启的易失 DRAM 恢复。
 
-包为 24 字节，页结构为 3088 字节，传输仍为 4096 字节。只用一个包，
-前 24 字节与主机字段对齐。当前固件按 64 + pkt_sum × 3088 复制，
-两个包就超过 4 KiB。入队和出队取模分别是 1024 和 512。本测试只用前三槽。
-固件不重算 CRC。适配器先核对固件回显的提交 CRC、ID、包字段和实际状态，
-再为主机接口重新计算完成页 CRC。不能据此宣称固件校验过 CRC。
-DATA 的 DCMA 基址和 CMD 队列存在重叠风险，测试避开前 1024 个块，
-并通过首个 CR 验证假定的 DATA 相对地址。没有改动 SDK。
+## 判定与故障处理
+
+- 只有退出码 0 和 `[PASS] dw/dr/cw/cr + XFS O_DIRECT bytes=4096` 同时出现
+  才算本次四接口通过。工具还检查了三个递增 epoch、CW 后 XFS 内容和
+  清空旧 DRAM 后从新 DRAM 块读取的内容。不会测试断电持久性。
+- POST 表示准备写 CMD 页。核对 COM5 的 cmd submit list、dev_name、nofst、
+  flag、ret 和 rsp_stu。step=3 且 rsp=0 时仍等待。主机必须可从对应 CMD LBA
+  读回盘内更新后的页。只读回提交页会超时。CRC 按该 SDK 回显提交值处理。
+- 如出现超时或命令通路错误，保留测试目录、分区和槽位，确认盘侧完成或排空后
+  再恢复。不要立即重复启动。若 CR 标记不符，检查实际 P6 字节偏移和 DATA 映射。
+- SDK 的 24 字节包从第 64 字节开始，126 包结构为 3088 字节，传输页补齐至 4 KiB。
+  上传版本的复制长度对多包不安全，故每页只使用一个包。其 head 按 1024 取模、
+  tail 按 512 取模，当前每个独占会话最多提交 511 页，包含探测页。
+  达到上限返回 OutOfSpace。该限制只能在盘侧修正并验证队列回绕后放宽。
+  当前同步迁移持有引擎锁，尚未支持多请求并发或在线重置。

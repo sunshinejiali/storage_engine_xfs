@@ -50,19 +50,7 @@ bash tests/kvse-real-test.sh nand
 
 ## 盘内搬运
 
-**仅在所有目标盘的相同 DATA 范围和 CMD 槽都已独占预留、固件地址映射已核对时运行。** 参数依次为槽号、DATA 区内 4 KiB 块偏移和块数。测试使用 node 0、dev 等于各盘的 ublk 编号、ns 等于打开设备的 NSID。
-
-```text
-bash tests/kvse-real-test.sh roundtrip SLOT OFFSET_4K BLOCKS_4K --dram-rw
-```
-
-此命令先覆盖每块就绪盘的指定 DRAM DATA 范围并通过 dw/dr 校验。没有平台适配器时 cw/cr 跳过，若没有其他失败则返回 77。平台需用 KVSE_CMD_TRANSPORT_SOURCE 提供如下工厂，按 layout->cmd_page(slot, out) 取得绝对地址。单分区旧工厂无法接收新基址，不会被自动调用。
-
-```cpp
-extern "C" kvse::ICmdTransport *kvse_create_cmd_transport_for_layout(
-    xnvme_dev *device, const kvse::NamespaceLayout *layout);
-```
-
-接入后，程序用新建的 NAND 文件取得连续 extent，在写租约内完成 cw、清空并核对 DRAM、cr、读回比较。单 packet 测试拒绝分散的目标 extent。命令引擎仍使用平台 ICmdTransport，软件不会伪造完成状态。出错或超时后须由平台确认排空，禁止直接复用目标或槽位。
-
-DRAM 池为本进程内管理，提交日志不能证明断电后数据仍在。回放遇到裸 DRAM 提交时返回 Offline，恢复机制需另行核验盘端数据。短期 CPU 文件租约不覆盖异步 GPU I/O，已发布的 NAND 文件需由引擎独占管理到读者排空。
+默认走存储引擎内置的 P6 CMD 通路。按[硬件联调说明](sdk_roundtrip.md)
+检查分区、盘内程序和独占队列。原来的外部工厂只在显式配置
+KVSE_CMD_TRANSPORT_SOURCE 或 KVSE_CMD_TRANSPORT_LIBRARIES 时用于旧平台入口。
+内置的 kvse_sdk_roundtrip 不依赖外部工厂，也不降级为模拟搬运。

@@ -23,6 +23,8 @@ public:
     // Reserves a free chunk or creates a new chunk of at least min_bytes.
     // On success, id identifies the chunk and path identifies its file.
     Status acquire(uint64_t min_bytes, ChunkId &id, std::string &path) override;
+    // Only engine-owned reservations (CW) or committed chunks (CR).
+    Status describe(ChunkId id, bool write, std::string &path, uint64_t &bytes);
     // Releases an uncommitted Reserved chunk after its I/O has drained.
     Status release(ChunkId id) override;
     // Marks a successfully reserved chunk as immutable and committed.

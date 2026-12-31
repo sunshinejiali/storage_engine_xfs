@@ -24,15 +24,16 @@ struct DramPacket {
     uint32_t dram_lba; // DRAM_DATA 区域内的相对 4KiB block offset
     uint32_t nand_lba; // NAND 区域内的相对 4KiB block offset
     uint32_t lba_size;  // 传输长度，单位 4KiB block
-    uint8_t reserved2[16];
+    uint8_t reserved2[8];
 };
 struct alignas(4096) DramPage {
-    uint16_t pkt_id;   // 0: first packet in page；1: second packet in page
+    uint16_t pkt_id;   // request tag echoed by firmware
     uint8_t page_use;  // enum dram_pkt_step
     uint8_t pkt_sum;   // number of packets in page
     uint32_t page_crc; // CRC32 of the page
     uint8_t page_reserved[56];
-    DramPacket packets[126]; // 126 * 32 = 4032
+    DramPacket packets[kCmdPackets];
+    uint8_t padding[4096 - 64 - kCmdPackets * sizeof(DramPacket)];
 };
 enum dram_pkt_step {
     dram_page_unuse = 0,
@@ -47,10 +48,14 @@ enum dram_rsp_stu : uint8_t {
     dram_rsp_type_err,
     dram_rsp_lba_err,
     dram_rsp_size_err,
+    dram_rsp_raw_err,
+    dram_rsp_io_err,
+    dram_rsp_timeout_err,
     dram_rsp_max_err,
 };
 #pragma pack(pop)
-static_assert(sizeof(DramPacket) == 32);
+static_assert(sizeof(DramPacket) == 24);
+static_assert(offsetof(DramPage, padding) == 3088);
 static_assert(sizeof(DramPage) == 4096);
 
 static_assert(offsetof(DramPacket, pkt_type) == 0);

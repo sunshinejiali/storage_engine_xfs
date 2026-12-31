@@ -110,7 +110,29 @@ static void test(uint32_t unit) {
     CHECK(scan() == Status::IoError);
     std::cout << "PASS unit=" << unit << " partition selection, bounds, slots, allocation, rollback\n";
 }
+// Regression for the actual ublkb2p5/p6 namespace. No device I/O here.
+static void p6_offsets() {
+    NamespaceLayout l{};
+    l.dram_partition = {"/dev/ublkb2p5", 5, 54687744, 6291456, 512};
+    l.nand_partition = {"/dev/ublkb2p6", 6, 60979200, 1012760576, 512};
+    l.cmd = {54818816, 1024};
+    l.dram = {54827008, 392192};
+    l.nand = {60979200, 126595072};
+    CmdTransferConfig c{};
+    auto build = [&](uint64_t lba) {
+        return make_cmd_transfer(l, {0,2,1}, 0, {54835200,8}, {lba,8}, c);
+    };
+    CHECK(build(60979200) == Status::Ok && c.nand_lba == 0);
+    CHECK(build(60979304) == Status::Ok && c.nand_lba == 13 &&
+          c.dram_lba == 1024 && c.lba_size == 1);
+    CHECK(build(60979192) == Status::InvalidArg);
+    CHECK(build(60979305) == Status::InvalidArg);
+    CHECK(build(60979200 + 1012760576 - 8) == Status::Ok && c.nand_lba == 126595071);
+    CHECK(build(60979200 + 1012760576) == Status::InvalidArg);
+}
+
 int main() {
+    p6_offsets();
     test(512);
     test(4096);
 }

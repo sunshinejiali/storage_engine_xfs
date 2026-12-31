@@ -21,6 +21,8 @@ add_library(kv_storage_engine
   src/l2p.cpp
   src/metadata_log.cpp
   src/cmd_page.cpp
+  src/sdk_cmd_transport.cpp
+  src/firmware_mover.cpp
   src/data_movement.cpp
   src/storage_engine.cpp
 )
@@ -56,6 +58,9 @@ if(KVSE_WITH_XAL)
 
   target_compile_definitions(kv_storage_engine PUBLIC KVSE_WITH_XAL=1)
   target_sources(kv_storage_engine PRIVATE src/xnvme_device.cpp)
+  # The real driver and engine entry point are available with tests disabled.
+  add_executable(kvse_sdk_roundtrip tools/kvse_sdk_roundtrip.cpp)
+  target_link_libraries(kvse_sdk_roundtrip PRIVATE kv_storage_engine)
 endif()
 
 add_executable(kvse_layout tools/kvse_layout.cpp)
@@ -95,6 +100,10 @@ if(KVSE_BUILD_TESTS)
     add_test(NAME kvse_xal_file_io COMMAND kvse_xal_tests)
     set_tests_properties(kvse_xal_file_io PROPERTIES SKIP_RETURN_CODE 77)
 
+    # Interactive hardware diagnostic only. Never run this from ctest.
+    add_executable(kvse_p6_console tests/p6_console.cpp)
+    target_link_libraries(kvse_p6_console PRIVATE kv_storage_engine)
+
     # 1. xal_chunk_demo
     add_executable(kvse_xal_chunk_demo tests/xal_chunk_demo.cpp)
     target_link_libraries(kvse_xal_chunk_demo PRIVATE kv_storage_engine)
@@ -115,13 +124,12 @@ if(KVSE_BUILD_TESTS)
       LABELS "requires_hardware;requires_nvme_xfs"
     )
 
-    # Opt-in single-device test for the 24-byte dram_disk packet ABI.
-    add_executable(kvse_sdk_roundtrip tests/sdk_roundtrip.cpp)
-    target_link_libraries(kvse_sdk_roundtrip PRIVATE kv_storage_engine)
-
-    # Four-interface integration test. A concrete firmware ICmdTransport is
-    # supplied by the platform integration at link/runtime; absent backend => SKIP.
-    add_executable(kvse_cw_cr_integration tests/mock_cw_cr_demo.cpp)
+    # Preserve external platform adapters only when explicitly configured.
+    if(KVSE_CMD_TRANSPORT_SOURCE OR KVSE_CMD_TRANSPORT_LIBRARIES)
+      add_executable(kvse_cw_cr_integration tests/mock_cw_cr_demo.cpp)
+    else()
+      add_executable(kvse_cw_cr_integration tools/kvse_sdk_roundtrip.cpp)
+    endif()
     target_link_libraries(kvse_cw_cr_integration PRIVATE kv_storage_engine)
     if(KVSE_CMD_TRANSPORT_SOURCE)
       target_sources(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_SOURCE})

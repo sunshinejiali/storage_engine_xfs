@@ -4,9 +4,7 @@ namespace kvse {
 namespace {
 bool valid_type(uint8_t t) { return t == dram_cmd_read || t == dram_cmd_write; }
 bool valid_status(uint8_t s) {
-    return s == dram_rsp_unuse || s == dram_rsp_ok || s == dram_rsp_type_err ||
-           s == dram_rsp_lba_err || s == dram_rsp_size_err ||
-           s == dram_rsp_max_err;
+    return s < dram_rsp_max_err;
 }
 bool all_zero(const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; ++i)
@@ -43,6 +41,7 @@ Status validate_packet(const DramPacket &p, uint64_t dram_cap,
 }
 Status validate_page(const DramPage &p, uint64_t dram_cap, uint64_t nand_cap) {
     if (p.page_use >= dram_page_max_step || p.pkt_sum > kCmdPackets ||
+        !all_zero(p.padding, sizeof(p.padding)) ||
         !all_zero(p.page_reserved, sizeof(p.page_reserved)) ||
         p.page_crc != page_crc32(p))
         return Status::Corruption;
