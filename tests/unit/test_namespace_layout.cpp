@@ -77,7 +77,9 @@ static void test(uint32_t unit) {
     CHECK(layout.cmd.capacity_4k == 1024 && layout.dram.capacity_4k == 392192);
     CHECK(layout.cmd.base_lba * unit == (512 + 64) * mib);
     CHECK(layout.dram.base_lba * unit == (512 + 68) * mib);
-    CHECK(layout.nand.base_lba * unit == 3584 * mib && layout.nand.capacity_4k == 262144);
+    CHECK(layout.nand_partition.start_lba * unit == 3584 * mib);
+    CHECK(layout.nand.base_lba * unit == 3588 * mib && layout.nand.capacity_4k == 261120);
+    CHECK(layout.valid_nand_region());
     NamespaceRange range{};
     CHECK(layout.cmd_page(1023, range) == Status::Ok);
     CHECK(range.start_lba + range.lba_count == layout.dram.base_lba);
@@ -95,6 +97,13 @@ static void test(uint32_t unit) {
     range.start_lba -= kIoAlign / unit;
     CHECK(make_cmd_transfer(layout, {}, 0, range, nand, cfg) == Status::InvalidArg);
     allocation_test(layout, tmp.path);
+    for (auto size : {4 * sectors - 8, 4 * sectors}) {
+        add_partition(root, 12, 3584 * sectors, size);
+        CHECK(scan() == Status::Corruption && !layout.nand.capacity_4k);
+    }
+    add_partition(root, 12, 3584 * sectors, 4 * sectors + 8);
+    CHECK(scan() == Status::Ok && layout.nand.capacity_4k == 1);
+    add_partition(root, 12, 3584 * sectors, 1024 * sectors);
     add_partition(root, 9, 512 * sectors, 3072 * sectors - 8);
     CHECK(scan() == Status::Corruption && !layout.dram.capacity_4k);
     add_partition(root, 9, 512 * sectors, 3072 * sectors + 8);
@@ -117,18 +126,27 @@ static void p6_offsets() {
     l.nand_partition = {"/dev/ublkb2p6", 6, 60979200, 1012760576, 512};
     l.cmd = {54818816, 1024};
     l.dram = {54827008, 392192};
-    l.nand = {60979200, 126595072};
+    l.nand = {60987392, 126594048};
     CmdTransferConfig c{};
     auto build = [&](uint64_t lba) {
         return make_cmd_transfer(l, {0,2,1}, 0, {54835200,8}, {lba,8}, c);
     };
-    CHECK(build(60979200) == Status::Ok && c.nand_lba == 0);
-    CHECK(build(60979304) == Status::Ok && c.nand_lba == 13 &&
+    CHECK(build(60979200) == Status::InvalidArg);
+    CHECK(build(60987384) == Status::InvalidArg);
+    CHECK(build(60987392) == Status::Ok && c.nand_lba == 0 && c.nand_capacity_4k == 126594048);
+    CHECK(build(60987496) == Status::Ok && c.nand_lba == 13 &&
           c.dram_lba == 1024 && c.lba_size == 1);
     CHECK(build(60979192) == Status::InvalidArg);
-    CHECK(build(60979305) == Status::InvalidArg);
-    CHECK(build(60979200 + 1012760576 - 8) == Status::Ok && c.nand_lba == 126595071);
+    CHECK(build(60987497) == Status::InvalidArg);
+    // The previous hardware probe logged P6 byte 0x40819000, not a CMD-relative offset.
+    CHECK(build(60979200 + 0x40819000 / 512) == Status::Ok && c.nand_lba == 263193);
+    CHECK(0x400000ULL + c.nand_lba * kIoAlign == 0x40819000);
+    CHECK(build(60979200 + 1012760576 - 8) == Status::Ok && c.nand_lba == 126594047);
     CHECK(build(60979200 + 1012760576) == Status::InvalidArg);
+    CHECK(make_cmd_transfer(l, {}, 0, {54835200,16}, {60979200 + 1012760576 - 8,16}, c)
+          == Status::InvalidArg);
+    l.nand = {60979200, 126595072}; // reject a stale zero-bias layout
+    CHECK(build(60987392) == Status::InvalidArg);
 }
 
 int main() {

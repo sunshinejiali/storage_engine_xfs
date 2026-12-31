@@ -14,6 +14,7 @@ static void print_layout(const std::filesystem::path &device, const kvse::Namesp
               << " blocks_4k=" << layout.dram.capacity_4k << '\n'
               << "  reserved [1600,3072) MiB\n"
               << "NAND=" << n.device_path << " start_lba=" << n.start_lba
+              << " reserved_4k=" << kvse::NamespaceLayout::nand_reserved_4k
               << " base_lba=" << layout.nand.base_lba
               << " blocks_4k=" << layout.nand.capacity_4k << '\n';
 }

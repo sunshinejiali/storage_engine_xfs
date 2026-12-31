@@ -10,6 +10,18 @@ bool read_number(const fs::path &file, uint64_t &out) {
     return in && in.peek() != '-' && (in >> out) && (in >> std::ws).eof();
 }
 
+RegionConfig nand_region(const PartitionInfo &p) {
+    constexpr auto reserved = NamespaceLayout::nand_reserved_4k;
+    if ((p.lba_bytes != 512 && p.lba_bytes != 4096) ||
+        p.lba_count > UINT64_MAX - p.start_lba)
+        return {};
+    const auto scale = kIoAlign / p.lba_bytes;
+    const auto blocks = p.lba_count / scale; // drop incomplete trailing blocks
+    if (p.start_lba % scale || blocks <= reserved)
+        return {};
+    return {p.start_lba + reserved * scale, blocks - reserved};
+}
+
 Status locate(const RegionConfig &region, uint32_t unit, uint64_t offset,
               uint64_t blocks, NamespaceRange &out) {
     out = {};
@@ -23,6 +35,12 @@ Status locate(const RegionConfig &region, uint32_t unit, uint64_t offset,
     return Status::Ok;
 }
 } // namespace
+
+bool NamespaceLayout::valid_nand_region() const {
+    const auto expected = nand_region(nand_partition);
+    return nand_partition.lba_bytes == dram_partition.lba_bytes && expected.capacity_4k &&
+           nand.base_lba == expected.base_lba && nand.capacity_4k == expected.capacity_4k;
+}
 
 Status NamespaceLayout::cmd_page(uint32_t slot, NamespaceRange &out) const {
     return locate(cmd, dram_partition.lba_bytes, slot, 1, out);
@@ -83,8 +101,9 @@ Status scan_namespace(const fs::path &root, uint32_t unit, uint64_t bytes,
     const auto &d = parts[parts.size() - 2];
     const auto &n = parts.back();
     const auto scale = kIoAlign / unit;
+    const auto nand = nand_region(n);
     if (d.lba_count != NamespaceLayout::disk_blocks * scale ||
-        d.start_lba % scale || n.start_lba % scale || n.lba_count < scale)
+        d.start_lba % scale || !nand.capacity_4k)
         return Status::Corruption;
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto &p = parts[i];
@@ -100,8 +119,7 @@ Status scan_namespace(const fs::path &root, uint32_t unit, uint64_t bytes,
     out.namespace_lbas = bytes / unit;
     out.cmd = {d.start_lba + NamespaceLayout::cmd_offset * scale, NamespaceLayout::cmd_slots};
     out.dram = {d.start_lba + NamespaceLayout::data_offset * scale, NamespaceLayout::data_blocks};
-    // Exclude any final incomplete 4 KiB block without shifting the base.
-    out.nand = {n.start_lba, n.lba_count / scale};
+    out.nand = nand;
     return Status::Ok;
 }
 } // namespace kvse

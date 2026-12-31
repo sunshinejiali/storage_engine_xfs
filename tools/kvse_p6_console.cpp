@@ -2,6 +2,7 @@
 // Run only on the dedicated test namespace. No writes to P5 or SDK changes.
 #include "kvstore/data_movement.hpp"
 #include "kvstore/file_pool.hpp"
+#include "include/sdk_test_target.hpp"
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -45,8 +46,15 @@ bool confirm(std::istream &in, const Page &expected, uint64_t offset, bool write
         if (pos != std::string::npos) {
             unsigned long long phys{}, off{};
             unsigned bytes{}, flag{};
-            if (address || std::sscanf(line.c_str() + pos,
-                    "dev_name: nvme0n1p6, paddr: %llx, nofst: %llx, size: %x, flag: %x",
+            // Some builds print a separate debug device line before the full record.
+            if (line.find("paddr:", pos) == std::string::npos) continue;
+            auto record = std::string_view(line).substr(pos + sizeof("dev_name:") - 1);
+            const auto start = record.find_first_not_of(" \t");
+            if (start == std::string_view::npos) return false;
+            record.remove_prefix(start);
+            if (record.starts_with("/dev/")) record.remove_prefix(5);
+            if (address || std::sscanf(record.data(),
+                    "nvme0n1p6, paddr: %llx, nofst: %llx, size: %x, flag: %x",
                     &phys, &off, &bytes, &flag) != 4 ||
                 phys != dcma || off != offset || bytes != sizeof(Page) || flag != unsigned(write)) {
                 std::cerr << "[STOP] Unexpected device, paddr, nofst, size or direction.\n";
@@ -85,10 +93,10 @@ bool file_matches(const std::string &path, const Page &expected) {
 
 int run(const UblkDevice &d) {
     const auto &p = d.layout.nand_partition;
-    if (!d.ready() || d.homi.bdf != "0000:03:00.0" || d.homi.nsid != 1 || d.homi.homi_id != 1 ||
+    if (!d.ready() || !sdk_test_target(d.homi.bdf, false) || d.homi.nsid != 1 || d.homi.homi_id != 1 ||
         d.mountpoint != "/mnt/nvme-ublk-p6" || p.device_path != "/dev/ublkb2p6" ||
         p.start_lba != 60979200 || p.lba_count != 1012760576 || p.lba_bytes != 512 ||
-        d.layout.nand.base_lba != p.start_lba || d.layout.dram.base_lba != 54827008)
+        !d.layout.valid_nand_region() || d.layout.dram.base_lba != 54827008)
         return 1;
     XalContext ctx;
     if (ctx.open_ublk(d) != Status::Ok) return 1;
@@ -104,7 +112,8 @@ int run(const UblkDevice &d) {
         return 1;
     std::cout << "Keep " << path << std::endl;
     XalExtentResolver resolver(ctx);
-    XnvmeDeviceIo io(ctx.device(), p.start_lba, p.lba_count);
+    const auto &nand = d.layout.nand;
+    XnvmeDeviceIo io(ctx.device(), nand.base_lba, nand.capacity_4k * (kIoAlign / p.lba_bytes));
     Page marker{}, got{}, zero{};
     if (::getrandom(marker.data(), sizeof(Page), 0) != ssize_t(sizeof(Page)) || marker == zero ||
         dw(resolver, io, path, 0, marker.data(), sizeof(Page)) != Status::Ok ||
@@ -117,10 +126,11 @@ int run(const UblkDevice &d) {
         if (extents.size() != 1 || extents[0].namespace_lba_count != 8)
             return Status::Corruption;
         const auto lba = extents[0].namespace_lba;
-        if (lba <= p.start_lba || lba > p.start_lba + p.lba_count - 8 ||
-            (lba - p.start_lba) % 8) return Status::Corruption;
-        const auto block = (lba - p.start_lba) / 8;
-        const auto offset = block * sizeof(Page);
+        CmdRegionRange range{};
+        if (!derive_cmd_region_range({lba, 8}, nand, p.lba_bytes, range) ||
+            range.offset_4k > UINT32_MAX) return Status::Corruption;
+        const auto block = range.offset_4k;
+        const auto offset = (lba - p.start_lba) * p.lba_bytes;
         auto matches = [&](const Page &want) {
             return io.read(lba, 8, got.data()) == Status::Ok && got == want;
         };

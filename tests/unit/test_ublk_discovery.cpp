@@ -34,7 +34,7 @@ static void disk(const fs::path &root, std::string name, int unit, int minor, in
         std::ofstream(path / "size") << length;
         node(path, id);
     };
-    add(n, 6299648, 8192, minor + 3);
+    add(n, 6299648, 16384, minor + 3);
     add(1, 2048, 2048, minor + 1);
     add(d, 8192, 6291456, minor + 2);
 }
@@ -99,8 +99,9 @@ int main() {
     CHECK(disks[0].layout.nand_partition.device_path == "/dev/ublkb2p6");
     CHECK(disks[1].layout.dram_partition.device_path == "/dev/ublkb10p9");
     CHECK(disks[1].layout.nand_partition.device_path == "/dev/ublkb10p12");
-    CHECK(disks[0].layout.nand.base_lba == 6299648);
-    CHECK(disks[1].layout.nand.base_lba == 6299648 / 8);
+    CHECK(disks[0].layout.nand.base_lba == 6299648 + 8192);
+    CHECK(disks[1].layout.nand.base_lba == 6299648 / 8 + 1024);
+    CHECK(disks[0].layout.nand.capacity_4k == 1024 && disks[1].layout.nand.capacity_4k == 1024);
     CHECK(!disks[0].ready() && !disks[1].ready());
     std::ofstream(info) << "1 0 259:23 / /mnt/other\\040disk rw shared:1 - xfs /dev/alias rw\n"
                         << "2 0 259:13 / /mnt/data rw,relatime - xfs /dev/ublkb2p6 rw\n";

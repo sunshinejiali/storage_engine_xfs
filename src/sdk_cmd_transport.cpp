@@ -27,9 +27,7 @@ Status SdkCmdTransport::transfer(MoveDirection direction, NamespaceRange dram,
     if (slot_ >= 511)
         return Status::OutOfSpace;
     if (!io_ || !timeout_ms || (direction != MoveDirection::Load &&
-        direction != MoveDirection::Offload) ||
-        layout_.nand.base_lba != layout_.nand_partition.start_lba ||
-        layout_.nand_partition.lba_bytes != layout_.dram_partition.lba_bytes)
+        direction != MoveDirection::Offload))
         return Status::InvalidArg;
     CmdTransferConfig cfg{};
     auto st = make_cmd_transfer(layout_, disk_, slot_, dram, nand, cfg);
@@ -52,8 +50,7 @@ Status SdkCmdTransport::submit(const DiskKey &key, uint16_t slot,
     if (sent_.page_use != dram_page_to_dev || sent_.pkt_sum != 1 || p.rsp_stu ||
         validate_page(sent_, layout_.dram.capacity_4k, layout_.nand.capacity_4k) != Status::Ok)
         return Status::InvalidArg;
-    // P6 offset is already relative to the partition, in 4 KiB units.
-    // No additional DRAM partition size, displacement or alternative address.
+    // The packet is region-relative. Only the physical P6 log includes the prefix.
     sent_.pkt_id = tag_++;
     sent_.page_crc = page_crc32(sent_);
     last_id_ = last_step_ = last_rsp_ = -1;
@@ -61,7 +58,8 @@ Status SdkCmdTransport::submit(const DiskKey &key, uint16_t slot,
                  "nand_4k=%u blocks=%u P6_bytes=0x%llx\n",
                  p.pkt_type == dram_cmd_write ? "cw" : "cr", unsigned(slot),
                  unsigned(sent_.pkt_id), (unsigned long long)page_.start_lba,
-                 p.dram_lba, p.nand_lba, p.lba_size, (unsigned long long)p.nand_lba * 4096);
+                 p.dram_lba, p.nand_lba, p.lba_size,
+                 (unsigned long long)(NamespaceLayout::nand_reserved_4k + p.nand_lba) * kIoAlign);
     // A failed write/flush can be ambiguous. Keep the session blocked.
     pending_ = true;
     auto rc = io_->write(page_.start_lba, static_cast<uint32_t>(page_.lba_count), &sent_);

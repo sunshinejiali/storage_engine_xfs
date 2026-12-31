@@ -12,7 +12,7 @@ struct PartitionInfo {
     bool operator==(const PartitionInfo &) const = default;
 };
 
-// All offsets below are relative to the start of the penultimate partition.
+// CMD and DATA offsets are relative to the penultimate partition.
 struct NamespaceLayout {
     static constexpr uint64_t blocks_per_mib = (1ULL << 20) / kIoAlign;
     static constexpr uint64_t disk_blocks = 3072 * blocks_per_mib;
@@ -22,6 +22,11 @@ struct NamespaceLayout {
     static constexpr uint64_t data_blocks = (1536 - 4) * blocks_per_mib;
     static_assert(kCmdPageBytes == kIoAlign && cmd_offset + cmd_slots == data_offset);
     static_assert(data_offset + data_blocks == 1600 * blocks_per_mib);
+
+    // Firmware maps NAND block 0 to byte 0x400000 of the last partition.
+    // Keep the full partition for XFS/FIEMAP and the usable region for CMD.
+    static constexpr uint64_t nand_reserved_4k = 4 * blocks_per_mib;
+    bool valid_nand_region() const;
 
     PartitionInfo dram_partition, nand_partition;
     RegionConfig cmd{}, dram{}, nand{};

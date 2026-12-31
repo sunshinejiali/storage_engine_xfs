@@ -1,5 +1,6 @@
 #include "kvstore/data_movement.hpp"
 #include "kvstore/storage_engine.hpp"
+#include "include/sdk_test_target.hpp"
 #include <array>
 #include <charconv>
 #include <cstdio>
@@ -12,7 +13,6 @@
 
 namespace {
 using namespace kvse;
-using Block = std::array<uint8_t, kIoAlign>;
 
 bool number(std::string_view arg, uint64_t &n) {
     auto end = arg.data() + arg.size();
@@ -26,8 +26,9 @@ int fail(const char *phase, Status st) {
     return 1;
 }
 
-bool read_xfs(const std::string &path, const Block &expected) {
-    alignas(4096) Block got{};
+template<size_t N>
+bool read_xfs(const std::string &path, const std::array<uint8_t, N> &expected) {
+    alignas(4096) std::array<uint8_t, N> got{};
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return false;
@@ -35,15 +36,20 @@ bool read_xfs(const std::string &path, const Block &expected) {
     return ::close(fd) == 0 && n == ssize_t(got.size()) && got == expected;
 }
 
+template<bool Sequence>
+int roundtrip(XalContext &, StorageEngine &, const DiskKey &, const std::string &);
+
 int run(const UblkDevice &disk, uint64_t start, uint64_t size, std::string_view mode) {
-    if (!disk.ready() || disk.homi.bdf != "0000:03:00.0" || disk.homi.nsid != 1 ||
+    if (!sdk_test_target(disk.homi.bdf, mode != "--check"))
+        return 1;
+    if (!disk.ready() || disk.homi.nsid != 1 ||
         disk.homi.homi_id != 1 || disk.mountpoint != "/mnt/nvme-ublk-p6" ||
         disk.layout.dram_partition.device_path != "/dev/ublkb2p5" ||
         disk.layout.nand_partition.device_path != "/dev/ublkb2p6" ||
         disk.layout.cmd.base_lba != 54818816 || disk.layout.dram.base_lba != 54827008 ||
         disk.layout.nand_partition.lba_bytes != 512 ||
         disk.layout.nand_partition.start_lba != start ||
-        disk.layout.nand_partition.lba_count != size || disk.layout.nand.base_lba != start) {
+        disk.layout.nand_partition.lba_count != size || !disk.layout.valid_nand_region()) {
         std::cerr << "[STOP] ublk2 / BDF / P5 / P6 geometry mismatch " << disk.issue << '\n';
         return 1;
     }
@@ -51,7 +57,9 @@ int run(const UblkDevice &disk, uint64_t start, uint64_t size, std::string_view 
     auto rc = ctx.open_ublk(disk);
     if (rc != Status::Ok)
         return fail("open_ublk", rc);
-    std::cout << "[P6] base_lba=" << start << " size=" << size << " extra_offset=0" << std::endl;
+    std::cout << "[P6] start_lba=" << start << " size=" << size
+              << " reserved_4k=" << NamespaceLayout::nand_reserved_4k
+              << " NAND_base_lba=" << disk.layout.nand.base_lba << std::endl;
     if (mode == "--check")
         return 0;
     std::string dir = ctx.mountpoint() + "/kvse-sdk.XXXXXX";
@@ -75,64 +83,143 @@ int run(const UblkDevice &disk, uint64_t start, uint64_t size, std::string_view 
     if (mode == "--probe")
         return 0;
 
+    if (mode == "--sequence")
+        return roundtrip<true>(ctx, engine, key, dir);
+    return roundtrip<false>(ctx, engine, key, dir);
+}
+
+template<bool Sequence>
+int roundtrip(XalContext &ctx, StorageEngine &engine, const DiskKey &key, const std::string &dir) {
     constexpr ObjectId object = 1;
+    constexpr size_t blocks = Sequence ? 2 : 1;
+    constexpr size_t bytes = blocks * kIoAlign;
+    // DATA [0,1024) is guarded by the engine. Block 1024 is the CR probe.
+    constexpr uint64_t base = NamespaceLayout::cmd_slots + 1;
+    constexpr uint64_t destination = Sequence ? 6 : 1;
+    using Block = std::array<uint8_t, bytes>;
     Block payload{}, zero{}, got{};
     if (::getrandom(payload.data(), payload.size(), 0) != ssize_t(payload.size()) || payload == zero)
         return fail("getrandom", Status::IoError);
-    const auto plan = engine.begin_assembly({object, kIoAlign, TargetMedia::DramData, 1});
+    if constexpr (Sequence) {
+        // Different first bytes expose a swap even in a short diagnostic dump.
+        payload[0] = 0xa1;
+        payload[kIoAlign] = 0xb2;
+    }
+    const auto plan = engine.begin_assembly({object, bytes, TargetMedia::DramData, 1});
     if (plan.status != Status::Ok)
         return fail("begin_assembly", plan.status);
     CmdRegionRange src{};
     if (plan.extents.size() != 1 || plan.extents[0].disk != key ||
         !derive_cmd_region_range({plan.extents[0].namespace_lba, plan.extents[0].lba_count},
                                  ctx.layout().dram, ctx.partition().lba_bytes, src) ||
-        src.count_4k != 1 || src.offset_4k != 1025)
+        src.count_4k != blocks || src.offset_4k != base)
         return fail("DRAM reservation", Status::Corruption);
+    ChunkId gap{};
+    uint64_t planned_lba{};
+    if constexpr (Sequence) {
+        // Hold logical blocks [2,6) without writing them. First-fit allocation
+        // for begin_load will then return [6,8), with [0,2) still retired.
+        std::string unused;
+        auto st = ctx.dram_pool()->acquire((destination - blocks) * kIoAlign, gap, unused);
+        if (st != Status::Ok)
+            return fail("reserve gap", st);
+        if (gap != base + blocks + 1) // DramPool IDs are one-based
+            return fail("gap placement", Status::Corruption);
+
+        // The fresh pool contains only the released CR marker chunk.
+        // Require a single 8 KiB prefix so CW and CR each use one packet.
+        std::vector<PhysicalExtent> prefix;
+        XalExtentResolver resolver(ctx);
+        st = resolver.resolve_prefix(dir + "/chunk-1.bin", bytes, prefix);
+        if (st != Status::Ok)
+            return fail("resolve P6 test file", st);
+        CmdRegionRange file{};
+        if (prefix.size() != 1 || prefix.front().file_offset != 0 ||
+            !derive_cmd_region_range({prefix[0].namespace_lba, prefix[0].namespace_lba_count},
+                                     ctx.layout().nand, ctx.partition().lba_bytes, file) ||
+            file.count_4k != blocks)
+            return fail("need contiguous private P6 extent", Status::Corruption);
+        planned_lba = prefix[0].namespace_lba;
+        std::cout << "[MAP] logical DATA 0 -> " << base << ", DATA 6 -> " << base + destination
+                  << ", file 0 -> NAND block " << file.offset_4k
+                  << ", P6 block " << NamespaceLayout::nand_reserved_4k + file.offset_4k << std::endl;
+    }
     auto put = [&](const Block &b) {
+        if constexpr (Sequence)
+            std::cout << "[1/5] dw 0 2" << std::endl;
+        auto st = dw(ctx, src.offset_4k, b.data(), b.size());
+        if (st != Status::Ok)
+            return st;
+        if constexpr (Sequence)
+            std::cout << "[2/5] dr 0 2" << std::endl;
         got.fill(0x5a);
-        return dw(ctx, src.offset_4k, b.data(), b.size()) == Status::Ok &&
-               dr(ctx, src.offset_4k, got.data(), got.size()) == Status::Ok && got == b;
+        st = dr(ctx, src.offset_4k, got.data(), got.size());
+        if (st != Status::Ok)
+            return st;
+        return got == b ? Status::Ok : Status::Corruption;
     };
-    if (!put(payload)) {
+    auto rc = put(payload);
+    if (rc != Status::Ok) {
         (void)engine.object_write_done({plan.assembly_id, WriteResult::Failed, WriteError::DeviceError});
-        return fail("dw/dr", Status::IoError);
+        return fail("dw/dr", rc);
     }
     auto done = engine.object_write_done({plan.assembly_id, WriteResult::Success, WriteError::None});
     if (done.status != Status::Ok || !done.committed_epoch)
         return fail("commit DRAM", done.status);
     std::cout << "[PASS] dw/dr epoch=" << *done.committed_epoch << std::endl;
+    if constexpr (Sequence)
+        std::cout << "[3/5] cw 0 0 2" << std::endl;
     rc = engine.begin_offload(object, *done.committed_epoch);
     if (rc != Status::Ok)
         return fail("begin_offload/CW", rc);
     L2PEntry nand{};
-    if (engine.read_lookup(object, 0, kIoAlign, nand) != Status::Ok || !nand.nand ||
+    if (engine.read_lookup(object, 0, bytes, nand) != Status::Ok || !nand.nand ||
         nand.dram || nand.nand->size() != 1 || nand.epoch <= *done.committed_epoch)
         return fail("NAND L2P", Status::Corruption);
     const auto &e = nand.nand->front().extent;
+    if constexpr (Sequence) {
+        if (e.chunk != 1 || e.physical.start_lba != planned_lba ||
+            nand.nand->front().valid_bytes != bytes)
+            return fail("unexpected NAND mapping", Status::VersionMismatch);
+    }
     const auto path = dir + "/chunk-" + std::to_string(e.chunk) + ".bin";
     if (!read_xfs(path, payload))
         return fail("XFS after CW", Status::Corruption);
     std::cout << "[PASS] CW + XFS O_DIRECT file=" << path << " ns_lba="
               << e.physical.start_lba << " epoch=" << nand.epoch << std::endl;
-    // No GPU publisher or other readers in this exclusive, single-object run.
-    if (!put(zero))
-        return fail("clear old DRAM", Status::IoError);
+    if constexpr (Sequence) {
+        std::cout << "[4/5] cr 6 0 2" << std::endl;
+    } else {
+        // Preserve the original single-block diagnostic.
+        rc = put(zero);
+        if (rc != Status::Ok)
+            return fail("clear old DRAM", rc);
+    }
     rc = engine.begin_load(object, nand.epoch);
     if (rc != Status::Ok)
         return fail("begin_load/CR", rc);
     L2PEntry loaded{};
     CmdRegionRange dst{};
-    if (engine.read_lookup(object, 0, kIoAlign, loaded) != Status::Ok || loaded.nand ||
+    if (engine.read_lookup(object, 0, bytes, loaded) != Status::Ok || loaded.nand ||
         !loaded.dram || loaded.dram->size() != 1 || loaded.epoch <= nand.epoch ||
         engine.derive_cmd_address(loaded.dram->front().extent, dst) != Status::Ok ||
-        dst.count_4k != 1 || dst.offset_4k != 1026)
+        dst.count_4k != blocks || dst.offset_4k != base + destination)
         return fail("DRAM L2P", Status::Corruption);
+    if constexpr (Sequence)
+        std::cout << "[5/5] dr 6 2" << std::endl;
     got.fill(0);
-    if (dr(ctx, dst.offset_4k, got.data(), got.size()) != Status::Ok ||
-        got != payload || !read_xfs(path, payload))
+    rc = dr(ctx, dst.offset_4k, got.data(), got.size());
+    if (rc != Status::Ok)
+        return fail("final dr", rc);
+    if (got != payload || !read_xfs(path, payload))
         return fail("final DRAM/XFS comparison", Status::Corruption);
+    if constexpr (Sequence) {
+        rc = ctx.dram_pool()->release(gap);
+        if (rc != Status::Ok)
+            return fail("release gap", rc);
+    }
     std::cout << "[PASS] CR + DR epoch=" << loaded.epoch << '\n'
-              << "[PASS] dw/dr/cw/cr + XFS O_DIRECT bytes=4096\n";
+              << "[PASS] dw/dr/cw/cr + XFS O_DIRECT bytes=" << bytes << "\n";
     return 0;
 }
 } // namespace
@@ -144,10 +231,10 @@ int main(int argc, char **argv) {
     const bool check = mode == "--check";
     uint64_t start{}, size{};
     if ((check ? argc != 4 : argc != 5) ||
-        (!check && ((mode != "--probe" && mode != "--roundtrip") ||
+        (!check && ((mode != "--probe" && mode != "--roundtrip" && mode != "--sequence") ||
                      std::string_view(argv[4]) != "--fresh-exclusive")) ||
         !number(argv[2], start) || !number(argv[3], size)) {
-        std::cerr << "usage: kvse_sdk_roundtrip --check|--probe|--roundtrip "
+        std::cerr << "usage: kvse_sdk_roundtrip --check|--probe|--roundtrip|--sequence "
                      "P6_START_512 P6_SIZE_512 [--fresh-exclusive]\n";
         return 2;
     }

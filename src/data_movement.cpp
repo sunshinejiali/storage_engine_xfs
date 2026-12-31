@@ -205,7 +205,7 @@ Status make_cmd_transfer(const NamespaceLayout &layout, DiskKey key, uint16_t sl
     CmdRegionRange d{}, n{};
     NamespaceRange page{};
     const auto unit = layout.dram_partition.lba_bytes;
-    if (layout.cmd_page(slot, page) != Status::Ok ||
+    if (!layout.valid_nand_region() || layout.cmd_page(slot, page) != Status::Ok ||
         !derive_cmd_region_range(dram, layout.dram, unit, d) ||
         !derive_cmd_region_range(nand, layout.nand, unit, n) ||
         d.count_4k != n.count_4k || d.count_4k > UINT32_MAX ||
