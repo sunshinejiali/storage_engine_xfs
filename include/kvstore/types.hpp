@@ -16,6 +16,7 @@ using AllocGen = uint64_t;
 using ChunkId = uint64_t;
 using RequestId = uint64_t;
 constexpr uint64_t kIoAlign = 4096;
+constexpr uint64_t kChunkBytes = 4ULL << 20;
 constexpr size_t kCmdPageBytes = 4096;
 constexpr size_t kCmdPackets = 126;
 enum class TargetMedia : uint8_t { DramData, Nand };

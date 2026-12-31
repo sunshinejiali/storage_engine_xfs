@@ -11,7 +11,7 @@ public:
         // Directory on the XFS filesystem that will store chunk files.
         std::string directory;
         // Size used to round each newly allocated chunk.
-        uint64_t chunk_bytes{4 * 1024 * 1024};
+        uint64_t chunk_bytes{kChunkBytes};
         // Maximum number of chunk files managed by this pool.
         uint32_t max_chunks{1024};
     };

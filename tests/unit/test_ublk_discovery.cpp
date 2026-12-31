@@ -1,5 +1,6 @@
-#include "../temp_dir.hpp"
-#include "../../src/ublk_discovery_internal.hpp"
+#include "check.hpp"
+#include "temp_dir.hpp"
+#include "kvstore/ublk_discovery_internal.hpp"
 #include "kvstore/storage_engine.hpp"
 #include <fstream>
 #include <iostream>
@@ -7,7 +8,6 @@
 
 using namespace kvse;
 namespace fs = std::filesystem;
-#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (0)
 
 static std::string fake_number(const fs::path &file) {
     std::string number;

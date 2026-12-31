@@ -1,6 +1,6 @@
 #include "kvstore/data_movement.hpp"
 #include "kvstore/file_pool.hpp"
-#include "../temp_dir.hpp"
+#include "temp_dir.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>

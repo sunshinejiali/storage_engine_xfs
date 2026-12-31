@@ -18,6 +18,10 @@ public:
         // Only NAND files are resolved through XAL.
         std::shared_ptr<IExtentResolver> xal;
         std::shared_ptr<FirmwareMover> mover{};
+
+        IFilePool *pool_for(TargetMedia media) const {
+            return media == TargetMedia::DramData ? dram_pool.get() : nand_pool.get();
+        }
     };
     StorageEngine(L2PManager &l2p, IMetadataLog &log) : l2p_(l2p), log_(log) {}
     Status register_disk(DiskRuntime runtime);
@@ -52,25 +56,26 @@ private:
         AssemblyId id{};
         BeginAssemblyReq req;
         DiskKey disk;
-        TargetMedia media{};
         SegmentList segments;
         std::vector<ChunkId> chunks;
         bool completed{};
         bool quarantined{};
-        bool commit_durable{};
-        bool cpu_installed{};
-        MapEpoch committed_epoch{};
+        std::optional<MapEpoch> committed_epoch; // present once COMMIT is durable
+
+        void complete() {
+            completed = true;
+            // Duplicate completion needs the epoch, not an entire extent plan.
+            SegmentList{}.swap(segments);
+            std::vector<ChunkId>{}.swap(chunks);
+        }
     };
-    struct Retired {
-        DiskKey disk;
-        ChunkId chunk;
-        MapEpoch after_epoch;
-    };
+    Status append_intent(const Reservation &, bool abort);
+    Status append_commit(const Reservation &, MapEpoch);
     BeginAssemblyResp begin_locked(const BeginAssemblyReq &, const DiskKey *only);
     ObjectWriteDoneResp finish_locked(const ObjectWriteDoneReq &);
     Status move_object(ObjectId, MapEpoch, MoveDirection);
     Status build_segments(DiskRuntime &, TargetMedia, uint64_t, SegmentList &,
-                          std::vector<ChunkId> &, std::vector<StarExtentV2> &);
+                          std::vector<ChunkId> &);
     Status release_chunks(DiskRuntime &, TargetMedia,
                           const std::vector<ChunkId> &);
     L2PManager &l2p_;
@@ -79,7 +84,6 @@ private:
     std::unordered_map<DiskKey, DiskRuntime, DiskKeyHash> disks_;
     std::unordered_map<AssemblyId, Reservation> reservations_;
     std::unordered_map<RequestId, AssemblyId> begin_dedup_;
-    std::vector<Retired> retired_;
     std::unordered_map<ObjectId, MapEpoch> pending_gpu_publish_;
     AssemblyId next_assembly_{1};
     AllocGen next_gen_{1};

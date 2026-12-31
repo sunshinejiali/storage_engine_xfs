@@ -17,7 +17,6 @@ add_library(kv_storage_engine
   src/namespace_layout.cpp
   src/ublk_discovery.cpp
   src/dram_pool.cpp
-  src/xal_extent_resolver.cpp
   src/l2p.cpp
   src/metadata_log.cpp
   src/cmd_page.cpp
@@ -25,9 +24,10 @@ add_library(kv_storage_engine
   src/firmware_mover.cpp
   src/data_movement.cpp
   src/storage_engine.cpp
+  src/storage_journal.cpp
 )
 
-target_include_directories(kv_storage_engine PUBLIC include)
+target_include_directories(kv_storage_engine PUBLIC include PRIVATE internal)
 target_compile_options(kv_storage_engine PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 target_link_libraries(kv_storage_engine PUBLIC pthread)
 
@@ -57,9 +57,11 @@ if(KVSE_WITH_XAL)
   endif()
 
   target_compile_definitions(kv_storage_engine PUBLIC KVSE_WITH_XAL=1)
-  target_sources(kv_storage_engine PRIVATE src/xnvme_device.cpp)
+  target_sources(kv_storage_engine PRIVATE src/xal_extent_resolver.cpp src/xnvme_device.cpp)
   # The real driver and engine entry point are available with tests disabled.
-  add_executable(kvse_sdk_roundtrip tools/kvse_sdk_roundtrip.cpp)
+  add_library(kvse_roundtrip_main OBJECT tools/kvse_sdk_roundtrip.cpp)
+  target_link_libraries(kvse_roundtrip_main PRIVATE kv_storage_engine)
+  add_executable(kvse_sdk_roundtrip $<TARGET_OBJECTS:kvse_roundtrip_main>)
   target_link_libraries(kvse_sdk_roundtrip PRIVATE kv_storage_engine)
 endif()
 
@@ -68,83 +70,59 @@ target_link_libraries(kvse_layout PRIVATE kv_storage_engine)
 
 if(KVSE_BUILD_TESTS)
   enable_testing()
-  add_executable(kvse_ublk_discovery tests/unit/test_ublk_discovery.cpp)
-  target_link_libraries(kvse_ublk_discovery PRIVATE kv_storage_engine)
-  add_test(NAME kvse_ublk_discovery COMMAND kvse_ublk_discovery)
 
-  add_executable(kvse_partition tests/unit/test_namespace_layout.cpp)
-  target_link_libraries(kvse_partition PRIVATE kv_storage_engine)
-  add_test(NAME kvse_partition COMMAND kvse_partition)
+  function(kvse_test_binary target source)
+    add_executable(${target} tests/${source})
+    target_link_libraries(${target} PRIVATE kv_storage_engine)
+    target_include_directories(${target} PRIVATE tests/support)
+  endfunction()
 
-  add_executable(kvse_smoke tests/smoke.cpp)
-  target_link_libraries(kvse_smoke PRIVATE kv_storage_engine)
+  function(kvse_unit target source)
+    kvse_test_binary(${target} unit/${source})
+    add_test(NAME ${target} COMMAND ${target})
+  endfunction()
 
-  # 新增：完整写流程demo
-  add_executable(kvse_write_demo tests/write_flow_demo.cpp)
-  target_link_libraries(kvse_write_demo PRIVATE kv_storage_engine)
+  kvse_unit(kvse_ublk_discovery test_ublk_discovery.cpp)
+  target_include_directories(kvse_ublk_discovery PRIVATE internal)
+  kvse_unit(kvse_partition test_namespace_layout.cpp)
+  kvse_unit(kvse_smoke test_cmd_page.cpp)
+  kvse_unit(kvse_write_demo test_write_flow.cpp)
+  kvse_unit(kvse_cpu_core_tests test_cpu_core.cpp)
+  kvse_unit(kvse_sdk_transport test_sdk_transport.cpp)
 
-  # The legacy smoke/write tests use assert for checks and setup calls.
-  target_compile_options(kvse_smoke PRIVATE -UNDEBUG)
-  target_compile_options(kvse_write_demo PRIVATE -UNDEBUG)
-  add_test(NAME kvse_smoke COMMAND kvse_smoke)
-  add_test(NAME kvse_write_demo COMMAND kvse_write_demo)
-
-  add_executable(kvse_cpu_core_tests tests/unit/test_cpu_core.cpp)
-  target_link_libraries(kvse_cpu_core_tests PRIVATE kv_storage_engine)
-  add_test(NAME kvse_cpu_core_tests COMMAND kvse_cpu_core_tests)
-
-  #======== 新增 xal 相关的 demo：仅 KVSE_WITH_XAL=ON 才编译 ==========
   if(KVSE_WITH_XAL)
-    add_executable(kvse_xal_tests tests/unit/test_xal.cpp)
-    target_link_libraries(kvse_xal_tests PRIVATE kv_storage_engine)
+    kvse_test_binary(kvse_xal_tests unit/test_xal.cpp)
     add_test(NAME kvse_xal_file_io COMMAND kvse_xal_tests)
     set_tests_properties(kvse_xal_file_io PROPERTIES SKIP_RETURN_CODE 77)
 
-    # Interactive hardware diagnostic only. Never run this from ctest.
-    add_executable(kvse_p6_console tests/p6_console.cpp)
+    # Interactive and hardware tests must never write during a normal CTest run.
+    add_executable(kvse_p6_console tools/kvse_p6_console.cpp)
     target_link_libraries(kvse_p6_console PRIVATE kv_storage_engine)
+    foreach(demo IN ITEMS xal_chunk_demo xal_storage_engine_demo)
+      kvse_test_binary(kvse_${demo} integration/${demo}.cpp)
+      add_test(NAME kvse_${demo} COMMAND kvse_${demo} --scan)
+      set_tests_properties(kvse_${demo} PROPERTIES
+        DISABLED TRUE LABELS "requires_hardware;requires_nvme_xfs")
+    endforeach()
 
-    # 1. xal_chunk_demo
-    add_executable(kvse_xal_chunk_demo tests/xal_chunk_demo.cpp)
-    target_link_libraries(kvse_xal_chunk_demo PRIVATE kv_storage_engine)
-    add_test(NAME kvse_xal_chunk_demo COMMAND kvse_xal_chunk_demo --scan)
-    set_tests_properties(kvse_xal_chunk_demo PROPERTIES
-      DISABLED TRUE
-      LABELS "requires_hardware;requires_nvme_xfs"
-    )
-
-    # 2. 新增：xal_storage_engine_demo
-    add_executable(kvse_xal_storage_engine_demo tests/xal_storage_engine_demo.cpp)
-    target_link_libraries(kvse_xal_storage_engine_demo PRIVATE kv_storage_engine)
-    
-    # 注册测试，同样因为依赖 NVMe+XFS 硬件环境，标记为 DISABLED 需要手动执行
-    add_test(NAME kvse_xal_storage_engine_demo COMMAND kvse_xal_storage_engine_demo --scan)
-    set_tests_properties(kvse_xal_storage_engine_demo PROPERTIES
-      DISABLED TRUE
-      LABELS "requires_hardware;requires_nvme_xfs"
-    )
-
-    # Preserve external platform adapters only when explicitly configured.
     if(KVSE_CMD_TRANSPORT_SOURCE OR KVSE_CMD_TRANSPORT_LIBRARIES)
-      add_executable(kvse_cw_cr_integration tests/mock_cw_cr_demo.cpp)
+      kvse_test_binary(kvse_cw_cr_integration integration/external_cmd.cpp)
+      if(KVSE_CMD_TRANSPORT_SOURCE)
+        target_sources(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_SOURCE})
+      endif()
+      if(KVSE_CMD_TRANSPORT_INCLUDE_DIRS)
+        target_include_directories(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_INCLUDE_DIRS})
+      endif()
+      if(KVSE_CMD_TRANSPORT_LIBRARIES)
+        target_link_libraries(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_LIBRARIES})
+      endif()
     else()
-      add_executable(kvse_cw_cr_integration tools/kvse_sdk_roundtrip.cpp)
-    endif()
-    target_link_libraries(kvse_cw_cr_integration PRIVATE kv_storage_engine)
-    if(KVSE_CMD_TRANSPORT_SOURCE)
-      target_sources(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_SOURCE})
-    endif()
-    if(KVSE_CMD_TRANSPORT_INCLUDE_DIRS)
-      target_include_directories(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_INCLUDE_DIRS})
-    endif()
-    if(KVSE_CMD_TRANSPORT_LIBRARIES)
-      target_link_libraries(kvse_cw_cr_integration PRIVATE ${KVSE_CMD_TRANSPORT_LIBRARIES})
+      # Keep the legacy executable name while compiling the built-in driver once.
+      add_executable(kvse_cw_cr_integration $<TARGET_OBJECTS:kvse_roundtrip_main>)
+      target_link_libraries(kvse_cw_cr_integration PRIVATE kv_storage_engine)
     endif()
     add_test(NAME kvse_cw_cr_integration COMMAND kvse_cw_cr_integration)
     set_tests_properties(kvse_cw_cr_integration PROPERTIES
-      SKIP_RETURN_CODE 77
-      LABELS "requires_hardware;requires_nvme_xfs;requires_cmd_transport"
-    )
+      SKIP_RETURN_CODE 77 LABELS "requires_hardware;requires_nvme_xfs;requires_cmd_transport")
   endif()
-
 endif()

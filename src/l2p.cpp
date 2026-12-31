@@ -71,9 +71,8 @@ Status L2PManager::install_cpu_at_epoch(const L2PEntry &n,
         return Status::AlreadyExists;
     }
 
-    L2PEntry v = n;
-    v.epoch = target_epoch;
-    entries_[n.object] = std::move(v);
+    auto entry = entries_.insert_or_assign(n.object, n).first;
+    entry->second.epoch = target_epoch;
     epoch_ = target_epoch;
     return Status::Ok;
 }

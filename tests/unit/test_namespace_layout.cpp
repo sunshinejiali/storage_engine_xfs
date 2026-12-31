@@ -1,4 +1,5 @@
-#include "../temp_dir.hpp"
+#include "check.hpp"
+#include "temp_dir.hpp"
 #include "kvstore/data_movement.hpp"
 #include "kvstore/dram_pool.hpp"
 #include "kvstore/storage_engine.hpp"
@@ -9,7 +10,6 @@
 
 using namespace kvse;
 namespace fs = std::filesystem;
-#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (0)
 
 static void add_partition(const fs::path &root, int number, uint64_t start, uint64_t size) {
     const auto dir = root / ("ublkb7p" + std::to_string(number));

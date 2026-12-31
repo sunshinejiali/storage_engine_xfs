@@ -13,7 +13,7 @@ check        Read-only inventory and readiness of every /dev/ublkbN.
 software     Rebuild and run host/image tests, including multi-device discovery.
 nand         Create new XFS files on EACH ready disk. Run plans and NAND dw/dr.
 roundtrip    Use the built-in engine path on ublkb2. Dedicated pool, CMD
-             slots 0..2 and DATA blocks 1024..1026. See sdk_roundtrip.md.
+             slots 0..2 and DATA blocks 1024..1026. See docs/Architecture_and_Testing.md.
 Only use reserved DATA ranges and CMD slots. Check firmware mapping first.
 HELP
 }

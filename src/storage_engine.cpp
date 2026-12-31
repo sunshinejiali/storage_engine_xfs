@@ -1,9 +1,7 @@
 #include "kvstore/storage_engine.hpp"
 #include "kvstore/namespace_layout.hpp"
-#include "firmware_mover.hpp"
+#include "kvstore/firmware_mover.hpp"
 #include <algorithm>
-#include <bit>
-#include <cstring>
 #include <limits>
 #ifdef KVSE_WITH_XAL
 #include "kvstore/xnvme_device.hpp"
@@ -13,38 +11,16 @@
 
 namespace kvse {
 namespace {
-constexpr uint16_t kLogBegin = 1, kLogAbort = 2, kLogCommit = 4;
-static_assert(std::endian::native == std::endian::little,
-              "Storage metadata v1 requires little-endian host encoding");
-#pragma pack(push, 1)
-struct CommitHeader {
-    uint32_t magic;
-    uint16_t version;
-    uint8_t media;
-    uint8_t reserved;
-    ObjectId object;
-    MapEpoch epoch;
-    uint64_t bytes;
-    uint32_t segment_count;
-};
-struct CommitSegment {
-    uint64_t object_offset;
-    uint32_t node, dev, ns;
-    // Commit v1 already persists the canonical Namespace absolute address.
-    uint64_t namespace_lba, namespace_lba_count, generation, chunk, valid_bytes;
-};
-#pragma pack(pop)
-// Keep the original BEGIN/ABORT record layout (including native padding)
-// stable.
-struct BeginLog {
-    ObjectId object;
-    AssemblyId assembly;
-    uint64_t bytes;
-    uint8_t media;
-    uint8_t state;
-};
-constexpr uint32_t kCommitMagic = 0x4b56434du;
-constexpr uint16_t kCommitVersion = 1;
+std::vector<StarExtentV2> gpu_plan(const SegmentList &segments) {
+    std::vector<StarExtentV2> result;
+    result.reserve(segments.size());
+    for (const auto &s : segments) {
+        const auto &e = s.extent;
+        result.push_back({e.disk, s.object_offset, e.physical.start_lba,
+                          e.physical.lba_count, static_cast<uint32_t>(e.chunk)});
+    }
+    return result;
+}
 } // namespace
 
 #ifdef KVSE_WITH_XAL
@@ -121,20 +97,17 @@ Status StorageEngine::remove_disk(const DiskKey &d) {
     }
     if (l2p_.references_disk(d))
         return Status::Busy;
-    it->second.config.online = false;
     disks_.erase(it);
     return Status::Ok;
 }
 Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
                                      uint64_t bytes, SegmentList &segs,
-                                     std::vector<ChunkId> &chunks,
-                                     std::vector<StarExtentV2> &gpu) {
-    auto pool = media == TargetMedia::DramData ? d.dram_pool : d.nand_pool;
-    auto xal = d.xal;
+                                     std::vector<ChunkId> &chunks) {
+    auto *pool = d.pool_for(media);
     const RegionConfig &region =
         media == TargetMedia::DramData ? d.config.dram : d.config.nand;
     const uint32_t lba_bytes = d.config.namespace_lba_bytes;
-    if (!pool || !xal || !bytes || !aligned(bytes) || !lba_bytes ||
+    if (!pool || !d.xal || !bytes || !aligned(bytes) || !lba_bytes ||
         kIoAlign % lba_bytes != 0) {
         return Status::InvalidArg;
     }
@@ -142,28 +115,24 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
         const Status cleanup = release_chunks(d, media, chunks);
         chunks.clear();
         segs.clear();
-        gpu.clear();
         return cleanup == Status::Ok ? cause : Status::IoError;
     };
 
     uint64_t remain = bytes, object_off = 0;
     while (remain > 0) {
-        const uint64_t request = std::min<uint64_t>(remain, 4ULL * 1024 * 1024);
+        const uint64_t request = std::min(remain, kChunkBytes);
         ChunkId cid{};
         std::string path;
         Status st = pool->acquire(request, cid, path);
         if (st != Status::Ok)
             return fail_and_rollback(st);
 
-        if (cid > std::numeric_limits<uint32_t>::max()) {
-            const Status current_release = pool->release(cid);
-            const Status rollback = fail_and_rollback(Status::OutOfSpace);
-            return current_release == Status::Ok ? rollback : Status::IoError;
-        }
         chunks.push_back(cid);
+        if (cid > std::numeric_limits<uint32_t>::max())
+            return fail_and_rollback(Status::OutOfSpace);
 
         std::vector<PhysicalExtent> phys;
-        st = pool->resolve_reserved(cid, path, request, *xal, phys);
+        st = pool->resolve_reserved(cid, path, request, *d.xal, phys);
         if (st != Status::Ok)
             return fail_and_rollback(st);
 
@@ -203,14 +172,6 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
             };
 
             segs.push_back({object_off + file_cursor, e, capacity});
-            gpu.push_back({
-                e.disk,
-                object_off + file_cursor,
-                e.physical.start_lba,
-                e.physical.lba_count,
-                static_cast<uint32_t>(cid & 0xffffffffu)
-            });
-
             file_cursor += capacity;
         }
 
@@ -229,7 +190,7 @@ Status StorageEngine::build_segments(DiskRuntime &d, TargetMedia media,
 
 Status StorageEngine::release_chunks(DiskRuntime &d, TargetMedia m,
                                      const std::vector<ChunkId> &ids) {
-    auto p = m == TargetMedia::DramData ? d.dram_pool : d.nand_pool;
+    auto *p = d.pool_for(m);
     if (!p)
         return Status::InvalidArg;
     Status result = Status::Ok;
@@ -261,7 +222,7 @@ BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const
                 resp.status = Status::Corruption;
                 return resp;
             }
-            if (ri->second.completed || ri->second.commit_durable) {
+            if (ri->second.completed || ri->second.committed_epoch) {
                 resp.status = Status::AlreadyExists;
                 return resp;
             }
@@ -274,14 +235,7 @@ BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const
             }
             resp.status = Status::Ok;
             resp.assembly_id = ri->second.id;
-            for (const auto &s : ri->second.segments)
-                resp.extents.push_back({
-                    s.extent.disk,
-                    s.object_offset,
-                    s.extent.physical.start_lba,
-                    s.extent.physical.lba_count,
-                    static_cast<uint32_t>(s.extent.chunk & 0xffffffffu)
-                });
+            resp.extents = gpu_plan(ri->second.segments);
             return resp;
         }
     }
@@ -293,19 +247,13 @@ BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const
             return resp;
         }
     }
-    bool online_disk_seen = false;
-    bool eligible_pool_seen = false;
-    Status last_allocation_error = Status::OutOfSpace;
+    Status last_allocation_error = Status::Offline;
     for (auto &[key, d] : disks_) {
         if (!d.config.online || (only && key != *only) ||
             (d.mover && d.mover->uncertain()))
             continue;
-        online_disk_seen = true;
-        auto pool = req.target_media == TargetMedia::DramData ? d.dram_pool
-                                                              : d.nand_pool;
-        if (!pool)
+        if (!d.pool_for(req.target_media))
             continue;
-        eligible_pool_seen = true;
         if (next_assembly_ == 0 ||
             next_assembly_ == std::numeric_limits<AssemblyId>::max()) {
             resp.status = Status::OutOfSpace;
@@ -315,11 +263,9 @@ BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const
         r.id = next_assembly_++;
         r.req = req;
         r.disk = key;
-        r.media = req.target_media;
         Status st = build_segments(d, req.target_media, req.object_size_bytes,
-                                   r.segments, r.chunks, resp.extents);
+                                   r.segments, r.chunks);
         if (st != Status::Ok) {
-            resp.extents.clear();
             last_allocation_error = st;
             // 一个 Object 不跨盘；仅在本盘容量不足/离线时整体换下一盘。
             if (st == Status::OutOfSpace || st == Status::Offline)
@@ -327,25 +273,23 @@ BeginAssemblyResp StorageEngine::begin_locked(const BeginAssemblyReq &req, const
             resp.status = st;
             return resp;
         }
-        BeginLog rec{req.object_id, r.id, req.object_size_bytes,
-                     static_cast<uint8_t>(req.target_media), 0};
-        st = log_.append(kLogBegin, &rec, sizeof(rec), true);
+        st = append_intent(r, false);
         if (st != Status::Ok) {
             (void)release_chunks(d, req.target_media, r.chunks);
-            resp.extents.clear();
             resp.status = st;
             return resp;
         }
         resp.assembly_id = r.id;
         resp.status = Status::Ok;
+        // Internal moves consume the segments directly and need no GPU write plan.
+        if (!only)
+            resp.extents = gpu_plan(r.segments);
         reservations_.emplace(r.id, std::move(r));
         if (req.request_id)
             begin_dedup_[req.request_id] = resp.assembly_id;
         return resp;
     }
-    resp.status = !online_disk_seen ? Status::Offline
-                  : !eligible_pool_seen ? Status::Offline
-                                        : last_allocation_error;
+    resp.status = last_allocation_error;
     return resp;
 }
 ObjectWriteDoneResp
@@ -375,11 +319,13 @@ ObjectWriteDoneResp StorageEngine::finish_locked(const ObjectWriteDoneReq &req) 
         return out;
     }
     if (r.completed) {
-        if (r.commit_durable) {
-            out.status = Status::Ok;
-            out.committed_epoch = r.committed_epoch;
-        } else
-            out.status = Status::Ok;
+        out.status = Status::Ok;
+        out.committed_epoch = r.committed_epoch;
+        return out;
+    }
+    // A retried completion cannot abort or append a second durable COMMIT.
+    if (r.committed_epoch) {
+        out.status = Status::Busy;
         return out;
     }
     auto dit = disks_.find(r.disk);
@@ -387,29 +333,26 @@ ObjectWriteDoneResp StorageEngine::finish_locked(const ObjectWriteDoneReq &req) 
         out.status = Status::Offline;
         return out;
     }
-    auto pool = r.media == TargetMedia::DramData ? dit->second.dram_pool
-                                                 : dit->second.nand_pool;
+    auto *pool = dit->second.pool_for(r.req.target_media);
     if (req.result == WriteResult::Failed) {
-        BeginLog rec{r.req.object_id, r.id, r.req.object_size_bytes,
-                     static_cast<uint8_t>(r.media), 2};
-        Status s = log_.append(kLogAbort, &rec, sizeof(rec), true);
+        Status s = append_intent(r, true);
         if (s != Status::Ok) {
             out.status = s;
             return out;
         }
-        s = release_chunks(dit->second, r.media, r.chunks);
+        s = release_chunks(dit->second, r.req.target_media, r.chunks);
         if (s != Status::Ok) {
             out.status = s;
             return out;
         }
-        r.completed = true;
+        r.complete();
         out.status = Status::Ok;
         return out;
     }
     L2PEntry next;
     next.object = r.req.object_id;
     next.stored_bytes = r.req.object_size_bytes;
-    if (r.media == TargetMedia::DramData)
+    if (r.req.target_media == TargetMedia::DramData)
         next.dram = r.segments;
     else
         next.nand = r.segments;
@@ -425,78 +368,38 @@ ObjectWriteDoneResp StorageEngine::finish_locked(const ObjectWriteDoneReq &req) 
         return out;
     }
     const MapEpoch target_epoch = l2p_.epoch() + 1;
-    if (!target_epoch ||
-        r.segments.size() >
-            (std::numeric_limits<uint32_t>::max() - sizeof(CommitHeader)) /
-                sizeof(CommitSegment)) {
-        out.status = Status::OutOfSpace;
-        return out;
-    }
-    std::vector<uint8_t> payload(sizeof(CommitHeader) +
-                                 r.segments.size() * sizeof(CommitSegment));
-    CommitHeader h{kCommitMagic,
-                   kCommitVersion,
-                   static_cast<uint8_t>(r.media),
-                   0,
-                   next.object,
-                   target_epoch,
-                   next.stored_bytes,
-                   static_cast<uint32_t>(r.segments.size())};
-    std::memcpy(payload.data(), &h, sizeof(h));
-    auto *dst = reinterpret_cast<CommitSegment *>(payload.data() + sizeof(h));
-    for (size_t i = 0; i < r.segments.size(); ++i) {
-        const auto &x = r.segments[i];
-        dst[i] = {
-            x.object_offset,
-            x.extent.disk.node,
-            x.extent.disk.dev,
-            x.extent.disk.ns,
-            x.extent.physical.start_lba,
-            x.extent.physical.lba_count,
-            x.extent.generation,
-            x.extent.chunk,
-            x.valid_bytes
-        };
-    }
-    s = log_.append(kLogCommit, payload.data(),
-                    static_cast<uint32_t>(payload.size()), true);
+    s = append_commit(r, target_epoch);
     if (s != Status::Ok) {
         out.status = s;
         return out;
     }
-    r.commit_durable = true;
     r.committed_epoch = target_epoch;
-    MapEpoch installed{};
     s = l2p_.install_cpu_at_epoch(
         next, had ? std::optional<MapEpoch>(previous.epoch) : std::nullopt,
         target_epoch);
-    if (s == Status::Ok)
-        installed = target_epoch;
-    if (s != Status::Ok || installed != target_epoch) {
-        out.status = s == Status::Ok ? Status::Corruption : s;
+    if (s != Status::Ok) {
+        out.status = s;
         return out;
     }
-    r.cpu_installed = true;
     // COMMIT is durable and CPU L2P is installed. Chunk state is reconciled
     // from this record after a crash; no rollback is allowed beyond this point.
     for (ChunkId cid : r.chunks) {
         s = pool->mark_committed(cid);
         if (s != Status::Ok) {
-            pending_gpu_publish_[next.object] = installed;
             out.status = s;
             return out;
         }
     }
-    pending_gpu_publish_[next.object] = installed;
     s = l2p_.publish_gpu(next.object);
     if (s != Status::Ok) {
+        pending_gpu_publish_[next.object] = target_epoch;
         out.status = s;
         return out;
     }
     pending_gpu_publish_.erase(next.object);
-    r.completed = true;
+    r.complete();
     out.status = Status::Ok;
-    out.committed_epoch = installed;
+    out.committed_epoch = target_epoch;
     return out;
 }
 Status StorageEngine::retry_gpu_publish(ObjectId id) {
@@ -515,121 +418,12 @@ Status StorageEngine::retry_gpu_publish(ObjectId id) {
         pending_gpu_publish_.erase(it);
         for (auto &[assembly_id, reservation] : reservations_) {
             (void)assembly_id;
-            if (reservation.req.object_id == id && reservation.commit_durable &&
+            if (reservation.req.object_id == id &&
                 reservation.committed_epoch == entry.epoch)
-                reservation.completed = true;
+                reservation.complete();
         }
     }
     return s;
-}
-Status StorageEngine::recover() {
-    std::lock_guard engine_lock(mu_);
-    if (l2p_.epoch() != 0)
-        return Status::Busy;
-    class Visitor final : public IMetadataLogVisitor {
-    public:
-        explicit Visitor(StorageEngine &e) : engine(e) {}
-        Status visit(uint16_t type, const void *data, uint32_t len) override {
-            if (type == kLogBegin || type == kLogAbort) {
-                if (len != sizeof(BeginLog))
-                    return Status::Corruption;
-                BeginLog record{};
-                std::memcpy(&record, data, sizeof(record));
-                const bool valid_media =
-                    record.media ==
-                        static_cast<uint8_t>(TargetMedia::DramData) ||
-                    record.media == static_cast<uint8_t>(TargetMedia::Nand);
-                if (!record.object || !record.assembly || !record.bytes ||
-                    !valid_media || (type == kLogBegin && record.state != 0) ||
-                    (type == kLogAbort && record.state != 2))
-                    return Status::Corruption;
-                return Status::Ok;
-            }
-            if (type != kLogCommit)
-                return Status::Corruption;
-            if (len < sizeof(CommitHeader))
-                return Status::Corruption;
-            CommitHeader h{};
-            std::memcpy(&h, data, sizeof(h));
-            if (h.magic != kCommitMagic || h.version != kCommitVersion ||
-                h.reserved || !h.object ||
-                (h.media != static_cast<uint8_t>(TargetMedia::DramData) &&
-                 h.media != static_cast<uint8_t>(TargetMedia::Nand)) ||
-                h.segment_count > (std::numeric_limits<uint32_t>::max() -
-                                   sizeof(CommitHeader)) /
-                                      sizeof(CommitSegment) ||
-                len != sizeof(CommitHeader) +
-                           h.segment_count * sizeof(CommitSegment))
-                return Status::Corruption;
-            L2PEntry e;
-            e.object = h.object;
-            e.stored_bytes = h.bytes;
-            SegmentList segs;
-            segs.reserve(h.segment_count);
-            const auto *src = reinterpret_cast<const CommitSegment *>(
-                static_cast<const uint8_t *>(data) + sizeof(h));
-            for (uint32_t i = 0; i < h.segment_count; ++i) {
-                const auto &x = src[i];
-                segs.push_back({
-                  x.object_offset,
-                  ExtentRef{
-                      {x.node, x.dev, x.ns},
-                      // media 要从 h.media 来，这里要往上拿
-                      static_cast<TargetMedia>(h.media),
-                      NamespaceRange{x.namespace_lba, x.namespace_lba_count},
-                      x.generation,
-                      x.chunk
-                  },
-                  x.valid_bytes
-              });
-            }
-            if (h.media == static_cast<uint8_t>(TargetMedia::DramData))
-                e.dram = segs;
-            else
-                e.nand = segs;
-            if (validate_l2p_entry(e) != Status::Ok)
-                return Status::Corruption;
-            auto di = engine.disks_.find(segs.front().extent.disk);
-            if (di == engine.disks_.end())
-                return Status::Offline;
-            auto pool = h.media == static_cast<uint8_t>(TargetMedia::DramData)
-                            ? di->second.dram_pool
-                            : di->second.nand_pool;
-            if (!pool)
-                return Status::Offline;
-            for (const auto &x : segs) {
-                const auto &dc = di->second.config;
-                const RegionConfig &region =
-                    h.media == static_cast<uint8_t>(TargetMedia::DramData)
-                        ? dc.dram : dc.nand;
-                CmdRegionRange derived{};
-                if (x.extent.physical.start_lba >= dc.namespace_lbas ||
-                    x.extent.physical.lba_count > dc.namespace_lbas - x.extent.physical.start_lba ||
-                    !derive_cmd_region_range(x.extent.physical, region,
-                                              dc.namespace_lba_bytes, derived) ||
-                    derived.count_4k * kIoAlign != x.valid_bytes) {
-                    return Status::Corruption;
-                }
-                Status rs = pool->recover_committed(x.extent.chunk);
-                if (rs != Status::Ok)
-                    return rs;
-            }
-            MapEpoch epoch{};
-            L2PEntry old;
-            bool had = engine.l2p_.lookup(e.object, old) == Status::Ok;
-            Status s = engine.l2p_.install_cpu_at_epoch(
-                e, had ? std::optional<MapEpoch>(old.epoch) : std::nullopt,
-                h.epoch);
-            if (s != Status::Ok)
-                return s;
-            epoch = h.epoch;
-            engine.pending_gpu_publish_[e.object] = epoch;
-            return Status::Ok;
-        }
-        StorageEngine &engine;
-    } visitor(*this);
-    auto *file_log = dynamic_cast<FileMetadataLog *>(&log_);
-    return file_log ? file_log->replay(visitor) : Status::InvalidArg;
 }
 Status StorageEngine::read_lookup(ObjectId id, uint64_t off, uint64_t bytes,
                                   L2PEntry &e) const {
@@ -747,12 +541,12 @@ Status StorageEngine::move_object(ObjectId id, MapEpoch expected, MoveDirection 
     }
     auto commit = finish_locked({r.id, WriteResult::Success, WriteError::None});
     if (commit.status != Status::Ok) {
-        if (!r.commit_durable)
+        if (!r.committed_epoch)
             r.quarantined = true;
         return commit.status;
     }
     // Retire, never free: old GPU readers may still hold the previous epoch.
-    auto previous = offload ? rt.dram_pool : rt.nand_pool;
+    auto *previous = rt.pool_for(src.front().extent.media);
     ChunkId last{};
     for (const auto &s : src) {
         if (last == s.extent.chunk)

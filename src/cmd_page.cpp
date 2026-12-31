@@ -1,5 +1,5 @@
 #include "kvstore/cmd_page.hpp"
-#include <limits>
+#include "kvstore/crc32.hpp"
 namespace kvse {
 namespace {
 bool valid_type(uint8_t t) { return t == dram_cmd_read || t == dram_cmd_write; }
@@ -15,16 +15,10 @@ bool all_zero(const uint8_t *p, size_t n) {
 } // namespace
 uint32_t page_crc32(const DramPage &p) {
     const auto *b = reinterpret_cast<const uint8_t *>(&p);
-    uint32_t c = ~0u;
-    for (size_t i = 0; i < sizeof(DramPage); ++i) {
-        if (i >= offsetof(DramPage, page_crc) &&
-            i < offsetof(DramPage, page_crc) + sizeof(p.page_crc))
-            continue;
-        c ^= b[i];
-        for (int j = 0; j < 8; ++j)
-            c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
-    }
-    return ~c;
+    // Firmware excludes the CRC field entirely, including its four bytes.
+    constexpr size_t prefix = offsetof(DramPage, page_crc);
+    constexpr size_t tail = prefix + sizeof(p.page_crc);
+    return detail::crc32(b + tail, sizeof(p) - tail, detail::crc32(b, prefix));
 }
 Status validate_packet(const DramPacket &p, uint64_t dram_cap,
                        uint64_t nand_cap) {

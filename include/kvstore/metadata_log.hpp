@@ -1,5 +1,6 @@
 #pragma once
 #include "interfaces.hpp"
+#include <mutex>
 #include <string>
 
 namespace kvse {

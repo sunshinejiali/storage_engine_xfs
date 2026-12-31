@@ -1,9 +1,8 @@
 #include "kvstore/metadata_log.hpp"
+#include "kvstore/crc32.hpp"
 #include <bit>
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
-#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,15 +28,6 @@ constexpr uint32_t kLogFileMagic = 0x4b565345u;
 constexpr uint32_t kRecordMagic = 0x4b565342u;
 constexpr uint16_t kLogVersion = 1;
 constexpr uint32_t kMaxPayload = 16u * 1024u * 1024u;
-uint32_t crc32(const uint8_t *p, size_t n) {
-    uint32_t c = ~0u;
-    for (size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (int b = 0; b < 8; ++b)
-            c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
-    }
-    return ~c;
-}
 bool pread_all(int fd, void *buf, size_t len, off_t off, size_t &got) {
     auto *p = static_cast<uint8_t *>(buf);
     got = 0;
@@ -54,6 +44,13 @@ bool pread_all(int fd, void *buf, size_t len, off_t off, size_t &got) {
         got += static_cast<size_t>(n);
     }
     return true;
+}
+bool valid_header(int fd) {
+    LogFileHeader h{};
+    size_t got{};
+    return pread_all(fd, &h, sizeof(h), 0, got) && got == sizeof(h) &&
+           h.magic == kLogFileMagic && h.version == kLogVersion &&
+           h.header_bytes == sizeof(h);
 }
 bool write_all(int fd, const void *buf, size_t len) {
     auto *p = static_cast<const uint8_t *>(buf);
@@ -98,16 +95,10 @@ Status FileMetadataLog::open() {
             fd_ = -1;
             return Status::IoError;
         }
-    } else {
-        LogFileHeader h{};
-        size_t got{};
-        if (!pread_all(fd_, &h, sizeof(h), 0, got) || got != sizeof(h) ||
-            h.magic != kLogFileMagic || h.version != kLogVersion ||
-            h.header_bytes != sizeof(h)) {
-            ::close(fd_);
-            fd_ = -1;
-            return Status::Corruption;
-        }
+    } else if (!valid_header(fd_)) {
+        ::close(fd_);
+        fd_ = -1;
+        return Status::Corruption;
     }
     return Status::Ok;
 }
@@ -122,7 +113,7 @@ Status FileMetadataLog::append(uint16_t type, const void *data, uint32_t bytes,
     if (start < 0)
         return Status::IoError;
     RecordHeader h{kRecordMagic, kLogVersion, type, bytes,
-                   crc32(static_cast<const uint8_t *>(data), bytes)};
+                   detail::crc32(static_cast<const uint8_t *>(data), bytes)};
     if (!write_all(fd_, &h, sizeof(h)) ||
         (bytes && !write_all(fd_, data, bytes))) {
         // A failed append must not leave a torn record in front of future
@@ -148,17 +139,10 @@ Status FileMetadataLog::replay(IMetadataLogVisitor &visitor) {
     if (::fstat(fd_, &st) != 0)
         return Status::IoError;
     const off_t file_size = st.st_size;
-    const off_t header_end = static_cast<off_t>(sizeof(LogFileHeader));
-    if (file_size < header_end)
+    if (!valid_header(fd_))
         return Status::Corruption;
-    off_t off = 0;
+    off_t off = sizeof(LogFileHeader);
     size_t got{};
-    LogFileHeader fh{};
-    if (!pread_all(fd_, &fh, sizeof(fh), off, got) || got != sizeof(fh) ||
-        fh.magic != kLogFileMagic || fh.version != kLogVersion ||
-        fh.header_bytes != sizeof(fh))
-        return Status::Corruption;
-    off = header_end;
     while (off < file_size) {
         RecordHeader rh{};
         if (!pread_all(fd_, &rh, sizeof(rh), off, got))
@@ -176,7 +160,7 @@ Status FileMetadataLog::replay(IMetadataLogVisitor &visitor) {
                                           payload_off, got) ||
                                got != payload.size()))
             return Status::IoError;
-        if (crc32(payload.data(), payload.size()) != rh.payload_crc)
+        if (detail::crc32(payload.data(), payload.size()) != rh.payload_crc)
             return Status::Corruption;
         Status s = visitor.visit(rh.type, payload.data(), rh.payload_len);
         if (s != Status::Ok)
