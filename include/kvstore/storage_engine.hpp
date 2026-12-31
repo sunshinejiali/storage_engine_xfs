@@ -43,7 +43,7 @@ public:
     // Call once after register_namespace(), before DRAM allocation. Requires
     // exclusive hardware ownership and a fresh firmware queue (head == 0).
     // Posts one real CR probe and enables moves only on a full marker match.
-    Status start_cmd_session(const DiskKey &disk);
+    Status start_cmd_session(const DiskKey &disk, ChunkId *probe_chunk = nullptr);
     // Synchronous moves of a committed object. Each publishes a new epoch.
     Status begin_offload(ObjectId id, MapEpoch expected);
     Status begin_load(ObjectId id, MapEpoch expected);

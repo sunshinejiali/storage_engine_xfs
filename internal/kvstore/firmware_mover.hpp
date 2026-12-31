@@ -9,7 +9,8 @@ class FirmwareMover {
 public:
     FirmwareMover(DiskKey, const NamespaceLayout &, std::shared_ptr<IDeviceIo> cmd,
                   std::shared_ptr<IDeviceIo> dram, std::shared_ptr<IDeviceIo> nand);
-    Status start(IFilePool &dram, XfsFilePool &nand, IExtentResolver &resolver);
+    Status start(IFilePool &dram, XfsFilePool &nand, IExtentResolver &resolver,
+                 ChunkId *probe_chunk = nullptr);
     Status copy(MoveDirection, const SegmentList &dram, const SegmentList &nand,
                 XfsFilePool &pool, IExtentResolver &resolver);
     bool ready() const { return verified_ && !transport_.uncertain(); }

@@ -2,6 +2,7 @@
 #include "data_movement.hpp"
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace kvse {
 // One queue per exclusively opened namespace. Firmware assigns slots in
@@ -25,7 +26,13 @@ private:
     std::shared_ptr<IDeviceIo> io_;
     // The engine reserves DATA[0,1024) for the firmware's DCMA command ring.
     std::shared_ptr<IDeviceIo> dcma_;
-    NamespaceRange reply_{};
+    Status prepare_reply();
+    Status read_reply(DramPage &);
+    Status decode(const DramPage &) const;
+    Status read_ring();
+    std::vector<DramPage> ring_;
+    uint16_t reply_slot_{};
+    uint32_t polls_{};
     bool use_dcma_{};
     uint16_t tag_, slot_{};
     bool pending_{}, completed_{};

@@ -28,7 +28,8 @@ FirmwareMover::FirmwareMover(DiskKey disk, const NamespaceLayout &layout,
       transport_(disk, layout, std::move(cmd), static_cast<uint16_t>(std::random_device{}()), dram),
       dram_io_(std::move(dram)), nand_io_(std::move(nand)) {}
 
-Status FirmwareMover::start(IFilePool &dram, XfsFilePool &nand, IExtentResolver &resolver) {
+Status FirmwareMover::start(IFilePool &dram, XfsFilePool &nand, IExtentResolver &resolver,
+                            ChunkId *probe_chunk) {
     if (started_)
         return ready() ? Status::AlreadyExists : Status::Busy;
     // In the supplied SDK the DCMA command ring aliases the first 4 MiB of
@@ -65,34 +66,74 @@ Status FirmwareMover::start(IFilePool &dram, XfsFilePool &nand, IExtentResolver 
     if (marker == zero || seed_file(path, marker) != Status::Ok)
         return Status::IoError;
     std::fprintf(stderr, "[PROBE] private marker %s\n", path.c_str());
+    const char *phase = "xal-lease";
     rc = resolver.with_file(path, bytes, true, [&](const auto &extents) {
+        phase = "extent";
         const auto count = static_cast<uint32_t>(drange.lba_count);
         if (extents.empty() || extents.front().file_offset != 0 ||
             extents.front().namespace_lba_count < count)
             return Status::Corruption;
         NamespaceRange nrange{extents.front().namespace_lba, count};
-        if (nand_io_->read(nrange.start_lba, count, got.data()) != Status::Ok ||
-            got != marker || dram_io_->write(drange.start_lba, count, zero.data()) != Status::Ok ||
-            dram_io_->flush() != Status::Ok ||
-            dram_io_->read(drange.start_lba, count, got.data()) != Status::Ok || got != zero)
-            return Status::IoError;
-        auto st = transport_.transfer(MoveDirection::Load, drange, nrange);
+        phase = "nand-range";
+        CmdRegionRange offset{};
+        std::fprintf(stderr, "[PROBE] marker_lba=%llu NAND_base_lba=%llu DATA[%u]_lba=%llu\n",
+                     (unsigned long long)nrange.start_lba, (unsigned long long)layout_.nand.base_lba,
+                     unsigned(scratch), (unsigned long long)drange.start_lba);
+        if (!derive_cmd_region_range(nrange, layout_.nand, layout_.nand_partition.lba_bytes, offset))
+            return Status::InvalidArg;
+        phase = "nand-read";
+        auto st = nand_io_->read(nrange.start_lba, count, got.data());
         if (st != Status::Ok)
             return st;
+        phase = "nand-marker-compare";
+        if (got != marker)
+            return Status::Corruption;
+        phase = "dram-zero-write";
+        st = dram_io_->write(drange.start_lba, count, zero.data());
+        if (st != Status::Ok)
+            return st;
+        phase = "dram-flush";
+        st = dram_io_->flush();
+        if (st != Status::Ok)
+            return st;
+        phase = "dram-read";
+        st = dram_io_->read(drange.start_lba, count, got.data());
+        if (st != Status::Ok)
+            return st;
+        phase = "dram-zero-compare";
+        if (got != zero)
+            return Status::Corruption;
+        phase = "cr-transfer";
+        st = transport_.transfer(MoveDirection::Load, drange, nrange);
+        if (st != Status::Ok) {
+            // Observation only. Data visibility cannot release an in-flight slot.
+            const auto read = dram_io_->read(drange.start_lba, count, got.data());
+            std::fprintf(stderr, "[PROBE] DATA[%u]=%s after failed CR, no retry or CW\n",
+                         unsigned(scratch), read != Status::Ok ? "read-error" :
+                         got == marker ? "marker" : got == zero ? "zero" : "different");
+            return st;
+        }
+        phase = "cr-readback";
         st = dram_io_->read(drange.start_lba, count, got.data());
         if (st != Status::Ok)
             return st;
         if (got != marker) {
-            std::fprintf(stderr, "[STOP] CR marker mismatch. CW disabled. Check DPU P6 nofst.\n");
+            std::fprintf(stderr, "[STOP] CR marker mismatch. CW disabled. Check DPU NAND nofst.\n");
             return Status::VersionMismatch;
         }
+        phase = "xal-release";
         return Status::Ok;
     });
     // On ambiguous completion keep both reservations pinned for recovery.
-    if (rc != Status::Ok)
+    if (rc != Status::Ok) {
+        std::fprintf(stderr, "[PROBE] phase=%s status=%d pending=%d\n",
+                     phase, int(rc), int(transport_.uncertain()));
         return rc;
+    }
     rc = nand.release(chunk);
     verified_ = rc == Status::Ok;
+    if (verified_ && probe_chunk)
+        *probe_chunk = chunk;
     return rc;
 }
 

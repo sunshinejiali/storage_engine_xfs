@@ -329,9 +329,13 @@ Status XalExtentResolver::with_file(const std::string &path, uint64_t bytes,
         return Status::InvalidArg;
     if (!lease_)
         return IExtentResolver::with_file(path, bytes, write, visit);
+    auto error = [](const char *op, int rc) {
+        std::fprintf(stderr, "[XAL] %s rc=%d\n", op, rc);
+        return xal_error(rc);
+    };
     const int fd = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
-        return xal_error(-errno);
+        return error("open", -errno);
     struct Guard {
         int fd;
         struct xal *handle;
@@ -341,6 +345,8 @@ Status XalExtentResolver::with_file(const std::string &path, uint64_t bytes,
             int rc = held ? xal_extents_release(handle, inode) : 0;
             int detach = inode ? xal_extents_detach_fd(handle, inode) : 0;
             int closed = ::close(fd);
+            if (rc || detach || closed)
+                std::fprintf(stderr, "[XAL] release=%d detach=%d close=%d\n", rc, detach, closed);
             fd = -1;
             return rc ? xal_error(rc) : (detach || closed ? Status::IoError : Status::Ok);
         }
@@ -352,19 +358,22 @@ Status XalExtentResolver::with_file(const std::string &path, uint64_t bytes,
         return Status::VersionMismatch;
     int rc = xal_extents_attach_fd(lease_, nullptr, fd, &guard.inode);
     if (rc)
-        return xal_error(rc);
+        return error("attach_fd", rc);
     struct xal_extents *spans = nullptr;
     rc = xal_extents_acquire(lease_, guard.inode, &spans);
     if (rc)
-        return xal_error(rc);
+        return error("acquire", rc);
     guard.held = true;
     std::vector<PhysicalExtent> extents;
     Status status = convert(lease_, spans, bytes, extents);
     // A raw write bypasses the page cache. Drain previous buffered writes
     // and drop clean cached copies under the exclusive lease.
-    if (status == Status::Ok && write &&
-        (::fdatasync(fd) || ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)))
-        status = Status::IoError;
+    if (status == Status::Ok && write) {
+        if (::fdatasync(fd))
+            status = error("fdatasync", -errno);
+        else if (const int err = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED))
+            status = error("fadvise", -err);
+    }
     if (status == Status::Ok)
         status = visit(extents);
     const auto released = guard.finish();

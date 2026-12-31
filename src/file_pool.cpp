@@ -1,6 +1,7 @@
 #include "kvstore/file_pool.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -11,7 +12,13 @@
 
 namespace kvse {
 XfsFilePool::XfsFilePool(Config c) : cfg_(std::move(c)) {}
+XfsFilePool::XfsFilePool(Config c, const NamespaceLayout &layout,
+                         std::shared_ptr<IExtentResolver> resolver)
+    : cfg_(std::move(c)), layout_(layout), resolver_(std::move(resolver)) {}
+
 Status XfsFilePool::initialize() {
+    if (layout_ && (!resolver_ || !layout_->valid_nand_region()))
+        return Status::InvalidArg;
     if (cfg_.directory.empty() || !cfg_.chunk_bytes ||
         !aligned(cfg_.chunk_bytes) || !cfg_.max_chunks)
         return Status::InvalidArg;
@@ -84,6 +91,57 @@ Status XfsFilePool::acquire(uint64_t min_bytes, ChunkId &id,
     std::lock_guard lk(mu_);
     if (!initialized_ || !aligned(min_bytes) || min_bytes == 0)
         return Status::InvalidArg;
+    if (!layout_)
+        return acquire_locked(min_bytes, id, path);
+
+    // XFS owns the whole partition. Keep unsuitable files allocated so XFS
+    // cannot hand the same prefix straight back. Never shift a physical LBA.
+    const auto &p = layout_->nand_partition;
+    const auto scale = kIoAlign / p.lba_bytes;
+    const auto base = layout_->nand.base_lba;
+    constexpr unsigned max_candidates = 8;
+    for (unsigned i = 0; i < max_candidates; ++i) {
+        ChunkId candidate{};
+        std::string file;
+        auto rc = acquire_locked(min_bytes, candidate, file);
+        if (rc != Status::Ok)
+            return rc;
+        auto &chunk = chunks_.at(candidate);
+        uint64_t lowest = UINT64_MAX;
+        rc = resolver_->with_file(file, chunk.bytes, false, [&](const auto &extents) {
+            uint64_t covered = 0;
+            for (const auto &e : extents) {
+                if (e.file_offset != covered || !e.length_bytes || !aligned(e.length_bytes) ||
+                    e.length_bytes > chunk.bytes - covered || e.namespace_lba % scale ||
+                    e.namespace_lba_count != e.length_bytes / p.lba_bytes ||
+                    e.namespace_lba < p.start_lba || e.namespace_lba >= p.start_lba + p.lba_count ||
+                    e.namespace_lba_count > p.start_lba + p.lba_count - e.namespace_lba)
+                    return Status::Corruption;
+                lowest = std::min(lowest, e.namespace_lba);
+                covered += e.length_bytes;
+            }
+            return covered == chunk.bytes ? Status::Ok : Status::Corruption;
+        });
+        if (rc != Status::Ok) {
+            // No raw I/O was issued. Propagate real resolver failures immediately.
+            chunk.state = State::Free;
+            std::fprintf(stderr, "[POOL] map %s status=%d\n", file.c_str(), int(rc));
+            return rc;
+        }
+        if (lowest < base) {
+            chunk.state = State::Quarantined;
+            std::fprintf(stderr, "[POOL] skip %s min_lba=%llu NAND_base_lba=%llu (reserved)\n",
+                         file.c_str(), (unsigned long long)lowest, (unsigned long long)base);
+            continue;
+        }
+        id = candidate;
+        path = std::move(file);
+        return Status::Ok;
+    }
+    return Status::OutOfSpace;
+}
+
+Status XfsFilePool::acquire_locked(uint64_t min_bytes, ChunkId &id, std::string &path) {
     for (auto &[cid, c] : chunks_)
         if (c.state == State::Free && c.bytes >= min_bytes) {
             c.state = State::Reserved;

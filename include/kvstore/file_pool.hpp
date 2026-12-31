@@ -1,5 +1,6 @@
 #pragma once
 #include "interfaces.hpp"
+#include "namespace_layout.hpp"
 #include <mutex>
 #include <unordered_map>
 namespace kvse {
@@ -16,6 +17,8 @@ public:
         uint32_t max_chunks{1024};
     };
     explicit XfsFilePool(Config cfg);
+    // Production NAND pools must exclude the firmware-reserved XFS prefix.
+    XfsFilePool(Config, const NamespaceLayout &, std::shared_ptr<IExtentResolver>);
     // Creates the pool directory and validates pool configuration.
     Status initialize();
     // Reconciles a chunk found on disk with a durable COMMIT record.
@@ -49,7 +52,10 @@ private:
         uint64_t bytes{};
         State state{State::Free};
     };
+    Status acquire_locked(uint64_t, ChunkId &, std::string &);
     Config cfg_;
+    std::optional<NamespaceLayout> layout_;
+    std::shared_ptr<IExtentResolver> resolver_;
     std::mutex mu_;
     std::unordered_map<ChunkId, Chunk> chunks_;
     ChunkId next_{1};

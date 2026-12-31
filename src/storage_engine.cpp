@@ -40,12 +40,12 @@ Status StorageEngine::register_namespace(const XalContext &context, NodeId node,
     runtime.config.mountpoint = context.mountpoint();
     runtime.config.pool_dir = dir;
     runtime.dram_pool = context.dram_pool();
-    auto nand = std::make_shared<XfsFilePool>(XfsFilePool::Config{dir});
+    runtime.xal = std::make_shared<XalExtentResolver>(context);
+    auto nand = std::make_shared<XfsFilePool>(XfsFilePool::Config{dir}, context.layout(), runtime.xal);
     auto status = nand->initialize();
     if (status != Status::Ok)
         return status;
     runtime.nand_pool = std::move(nand);
-    runtime.xal = std::make_shared<XalExtentResolver>(context);
     const auto &layout = context.layout();
     auto device = [&](const RegionConfig &region) {
         return std::make_shared<XnvmeDeviceIo>(context.device(), region.base_lba,
@@ -479,7 +479,7 @@ Status StorageEngine::select_offload_victims(const DiskKey &d, uint64_t bytes,
     out.clear();
     return Status::Ok;
 }
-Status StorageEngine::start_cmd_session(const DiskKey &disk) {
+Status StorageEngine::start_cmd_session(const DiskKey &disk, ChunkId *probe_chunk) {
     std::lock_guard lk(mu_);
     auto it = disks_.find(disk);
     if (it == disks_.end() || !it->second.config.online)
@@ -488,7 +488,7 @@ Status StorageEngine::start_cmd_session(const DiskKey &disk) {
     auto *pool = dynamic_cast<XfsFilePool *>(rt.nand_pool.get());
     if (!pool || !rt.dram_pool || !rt.mover)
         return Status::Offline;
-    return rt.mover->start(*rt.dram_pool, *pool, *rt.xal);
+    return rt.mover->start(*rt.dram_pool, *pool, *rt.xal, probe_chunk);
 }
 
 Status StorageEngine::begin_offload(ObjectId id, MapEpoch expected) {

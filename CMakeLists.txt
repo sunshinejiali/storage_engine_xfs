@@ -89,6 +89,7 @@ if(KVSE_BUILD_TESTS)
   kvse_unit(kvse_write_demo test_write_flow.cpp)
   kvse_unit(kvse_cpu_core_tests test_cpu_core.cpp)
   kvse_unit(kvse_sdk_transport test_sdk_transport.cpp)
+  target_include_directories(kvse_sdk_transport PRIVATE internal)
 
   if(KVSE_WITH_XAL)
     kvse_test_binary(kvse_xal_tests unit/test_xal.cpp)
